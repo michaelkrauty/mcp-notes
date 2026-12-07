@@ -1,11 +1,11 @@
 """MCP server for semantic note management."""
 
-__version__ = "1.3.17"
+__version__ = "1.4.0"
 
 
 def main() -> None:
     """Run the MCP server."""
-    from mcp_notes.__main__ import main as _main
+    from mcp_notes.__main__ import main as _main  # noqa: PLC0415
 
     _main()
 

@@ -79,7 +79,7 @@ class NoteSearchEngine:
         """
         self.note_store = note_store or NoteStore()
         self.storage = storage or QdrantStorage()
-        self.embedder = embedder or EmbeddingClient()
+        self.embedder = embedder or EmbeddingClient.from_settings(settings)
         self._global_vocab = global_vocab  # Use singleton if None
         self._collection_name: str | None = None
 

@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.4.0] - 2026-12-07
+
+### Added
+
+- Shared embedding profiles: the `[servers]` entry `mcp-notes` in vector-core's `embedding.toml` selects the profile for notes, glossary and facts, including its `auto_migrate` policy.
+- `get_embedding_status` reports the embedding configuration, all index generations, and whether the configuration matches the active one. It never contacts the embedding backend or starts a migration.
+
+### Changed
+
+- Startup auto-indexing runs in the background, so a slow or migrating embedding backend no longer delays the MCP handshake. Until it finishes, writes and the first search wait for it. Shutdown cancels it.
+- Requires vector-core 1.13.0, which refuses to return to a previous embedding model by configuration alone. Use `vector-core-embed rollback`. Upgrade and restart every process sharing an index together.
+
 ## [1.3.17] - 2026-11-02
 
 ### Changed

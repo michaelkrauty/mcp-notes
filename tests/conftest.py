@@ -1,5 +1,8 @@
 """Shared pytest fixtures for mcp-notes tests."""
 
+# Application imports must follow the environment setup.
+# ruff: noqa: PLC0415, PLR0915
+
 import atexit
 import os
 from pathlib import Path
@@ -23,6 +26,9 @@ os.environ.setdefault("VECTOR_QDRANT_URL", "http://127.0.0.1:1")
 # collection name from the environment would make tests write into, and their
 # teardown delete, a collection that is not theirs.
 os.environ.pop("VECTOR_COLLECTION_NAME", None)
+# Never read the host's embedding profiles.
+os.environ["VECTOR_EMBEDDING_CONFIG"] = ""
+os.environ.pop("VECTOR_EMBEDDING_PROFILE_NAME", None)
 
 # Settings read the environment once, at import, and an unset embedding
 # dimension leaves collection creation raising "embedding_dim not yet
@@ -82,6 +88,17 @@ from types import SimpleNamespace  # noqa: E402
 from unittest.mock import AsyncMock  # noqa: E402
 
 import pytest  # noqa: E402 - must follow the environment default above
+
+
+@pytest.fixture(autouse=True)
+def isolated_embedding_settings(monkeypatch):
+    """Disable the profile file and drop settings cached under another configuration."""
+    from vector_core.settings import clear_service_settings_cache  # noqa: PLC0415
+
+    monkeypatch.setenv("VECTOR_EMBEDDING_CONFIG", "")
+    clear_service_settings_cache()
+    yield
+    clear_service_settings_cache()
 
 
 def qdrant_and_embeddings_available() -> bool:
