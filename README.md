@@ -17,7 +17,7 @@ Supports stateless MCP `2026-07-28` requests and legacy MCP clients from the sam
 Requires [vector-core](https://github.com/michaelkrauty/vector-core).
 
 ```bash
-pip install git+https://github.com/michaelkrauty/vector-core.git@v1.12.1
+pip install git+https://github.com/michaelkrauty/vector-core.git@v1.13.0
 pip install git+https://github.com/michaelkrauty/mcp-notes.git
 ```
 
@@ -61,7 +61,7 @@ claude mcp add notes -- mcp-notes
 - **Glossary**: Shared term definitions with aliases and domains
 - **Fact Graph**: Subject-predicate-object triples with source tracking
 
-## Tools (38 total)
+## Tools (39 total)
 
 ### Notes (4)
 | Tool | Description |
@@ -135,11 +135,12 @@ claude mcp add notes -- mcp-notes
 | `check_fact_integrity` | Check specific fact's sources |
 | `revalidate_fact_sources` | Reset sources after verification |
 
-### Health (2)
+### Health (3)
 | Tool | Description |
 |------|-------------|
 | `reindex_notes` | Force full reindex |
 | `check_note_health` | Validate note structure, find errors |
+| `get_embedding_status` | Embedding configuration and index generations (read-only) |
 
 ## Data Model
 
@@ -189,14 +190,47 @@ Notes stored as `{slug}-{uuid}.md` organized by category subdirectories.
 | `NOTES_GIT_ENABLED` | `true` | Enable git versioning |
 | `NOTES_GIT_USER_NAME` | `Notes MCP` | Git commit author |
 | `NOTES_GIT_USER_EMAIL` | `notes@localhost` | Git commit email |
-| `NOTES_AUTO_INDEX` | `true` | Auto-index on startup |
+| `NOTES_AUTO_INDEX` | `true` | Auto-index in the background on startup |
 | `NOTES_COLLECTION_PREFIX` | `notes` | Qdrant collection prefix |
 
 Plus inherited vector-core settings (`VECTOR_QDRANT_URL`, `VECTOR_EMBEDDING_URL`, etc.).
 
+### Embedding profiles
+
+Servers can share named embedding profiles in `~/.config/vector-core/embedding.toml`. The `mcp-notes` entry in `[servers]` overrides `active` for this server:
+
+```toml
+active = "small"
+
+[servers]
+mcp-notes = "large"
+
+[profiles.small]
+url = "http://localhost:8080"
+model = "small-embedder"
+
+[profiles.large]
+url = "http://localhost:8080"
+model = "large-embedder"
+cache_namespace = "large-v1"
+auto_migrate = "never"  # migrate only with vector-core-embed
+```
+
+`VECTOR_EMBEDDING_*` environment variables take precedence over the profile. Restart the server after changing it.
+
+`vector-core-embed` can migrate an index before the server switches. `get_embedding_status` gives the `logical_collection_name` to pass:
+
+```bash
+vector-core-embed plan notes_0123456789ab --profile large
+vector-core-embed migrate notes_0123456789ab --profile large
+vector-core-embed profile use large --service mcp-notes  # then restart the server
+```
+
+If `plan` reports missing text, let the server migrate instead. To return to the previous model, use `vector-core-embed rollback`; reverting the configuration alone is refused.
+
 ### Changing embedding models
 
-Update the vector-core embedding configuration and restart the client. The first search or write automatically builds a compatible physical collection, including notes, chunks, glossary entries, facts, and other retained content in a shared collection. This also works with `NOTES_AUTO_INDEX=false`. There is no separate destructive reindex step.
+Update the vector-core embedding configuration and restart the client. The first search or write automatically builds a compatible physical collection (unless `auto_migrate` forbids it), including notes, chunks, glossary entries, facts, and other retained content in a shared collection. This also works with `NOTES_AUTO_INDEX=false`. There is no separate destructive reindex step.
 
 Model, resolved dimension, deployment namespace, and input formatting are part of the embedding identity. Change the deployment namespace whenever an unchanged model alias points to different weights. Reads and writes use a fixed physical generation; an older client that has been superseded must restart before further operations. Stop legacy server versions before changing configuration because those versions do not participate in migration locking.
 

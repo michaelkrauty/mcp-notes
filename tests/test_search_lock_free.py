@@ -17,6 +17,7 @@ waits up to an hour.
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID
@@ -218,14 +219,23 @@ async def test_search_after_a_replacement_with_another_identity_fails_closed(log
     assert len(binds_by(log, note.engine.embedder)) == 2
 
 
-async def test_search_after_a_same_identity_replacement_rebinds_under_the_lock(log, tmp_path):
+async def test_search_after_a_same_identity_replacement_rebinds_under_the_lock(
+    log, tmp_path, monkeypatch
+):
     note = await bound_note(log)
     await publish_replacement(note.engine, "another-model", tmp_path)
     # A client with the engine's identity migrates back, publishing a third generation.
     probe = offline_client("offline-model", tmp_path)
     assert probe.configured_identity() == note.engine.embedder.resolved_identity()
     await probe.close()
-    current = await publish_replacement(note.engine, "offline-model", tmp_path)
+    # Returning to a superseded model is refused unless explicitly allowed.
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            migration_module,
+            "ensure_embedding_collection",
+            partial(migration_module.ensure_embedding_collection, allow_rollback=True),
+        )
+        current = await publish_replacement(note.engine, "offline-model", tmp_path)
     assert current != note.generation.physical_name
     log.clear()
 

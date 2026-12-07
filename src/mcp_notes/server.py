@@ -1,5 +1,8 @@
 """MCP Notes Server - Semantic note management with vector search."""
 
+# Names imported here are re-exported; import order registers the tools.
+# ruff: noqa: F401, I001
+
 import json
 import logging
 from datetime import UTC, datetime
@@ -83,6 +86,7 @@ from mcp_notes.tools.categories import (  # noqa: E402, F401
 from mcp_notes.tools.health import (  # noqa: E402, F401
     reindex_notes,
     check_note_health,
+    get_embedding_status,
 )
 from mcp_notes.tools.glossary import (  # noqa: E402, F401
     add_glossary_entry,

@@ -1,9 +1,11 @@
 """Configuration for mcp-notes via environment variables."""
 
 from pathlib import Path
+from typing import ClassVar
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from vector_core.settings import VectorCoreSettingsMixin, settings as vector_settings
+from vector_core.settings import VectorCoreSettingsMixin
+from vector_core.settings import settings as vector_settings
 
 
 class NotesSettings(VectorCoreSettingsMixin, BaseSettings):
@@ -11,6 +13,9 @@ class NotesSettings(VectorCoreSettingsMixin, BaseSettings):
 
     Inherits vector-core settings (embedding_url, qdrant_url, etc.) via mixin.
     """
+
+    # Selects the [servers] entry of the shared embedding profile file.
+    embedding_service_name: ClassVar[str | None] = "mcp-notes"
 
     model_config = SettingsConfigDict(env_prefix="NOTES_")
 

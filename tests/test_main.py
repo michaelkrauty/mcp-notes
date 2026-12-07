@@ -1,5 +1,7 @@
 """Tests for mcp-notes CLI entry point."""
 
+# ruff: noqa: PLC0415
+
 import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -129,38 +131,80 @@ async def test_server_lifespan_keeps_startup_and_cleanup_on_serving_loop(
 
 
 @pytest.mark.asyncio
-async def test_server_lifespan_cleans_up_cancelled_startup(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_server_lifespan_serves_during_auto_index_and_stops_it_before_cleanup(
+    monkeypatch: pytest.MonkeyPatch, cancelled: bool
 ) -> None:
     from mcp_notes import __main__ as main_module  # noqa: PLC0415
     from mcp_notes import singletons  # noqa: PLC0415
     from mcp_notes.app import lifespan, mcp  # noqa: PLC0415
+    from mcp_notes.settings import settings  # noqa: PLC0415
 
-    startup_started = anyio.Event()
-    cleanup_finished = anyio.Event()
+    events: list[str] = []
+    indexing = anyio.Event()
 
-    async def cancelled_startup() -> None:
-        startup_started.set()
-        await anyio.sleep_forever()
+    async def blocked_index() -> None:
+        indexing.set()
+        try:
+            await anyio.sleep_forever()
+        finally:
+            await asyncio.sleep(0)
+            events.append("index stopped")
 
     async def fake_cleanup() -> None:
         # This checkpoint is cancelled immediately unless the lifespan shields it.
         await anyio.sleep(0)
-        cleanup_finished.set()
+        events.append("cleanup")
 
-    async def run_lifespan() -> None:
-        async with lifespan(mcp):
-            pytest.fail("cancelled startup must not enter the serving phase")
-
-    monkeypatch.setattr(main_module, "startup", cancelled_startup)
+    monkeypatch.setattr(settings, "auto_index", True)
+    monkeypatch.setattr(
+        main_module, "get_indexer", AsyncMock(return_value=SimpleNamespace(index_all=blocked_index))
+    )
     monkeypatch.setattr(singletons, "cleanup_async_resources", fake_cleanup)
 
-    async with anyio.create_task_group() as task_group:
-        task_group.start_soon(run_lifespan)
-        await startup_started.wait()
-        task_group.cancel_scope.cancel()
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as task_group:
+            async with lifespan(mcp):
+                await indexing.wait()
+                events.append("serving")
+                if cancelled:
+                    task_group.cancel_scope.cancel()
+                    await anyio.sleep(0)
 
-    assert cleanup_finished.is_set()
+    assert events == ["serving", "index stopped", "cleanup"]
+
+
+@pytest.mark.asyncio
+async def test_client_connects_while_auto_index_is_blocked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp_notes import __main__ as main_module  # noqa: PLC0415
+    from mcp_notes.server import mcp  # noqa: PLC0415
+    from mcp_notes.settings import settings  # noqa: PLC0415
+
+    monkeypatch.setattr(settings, "auto_index", True)
+    monkeypatch.setattr(main_module, "get_indexer", anyio.sleep_forever)
+
+    with anyio.fail_after(5):
+        async with Client(mcp, cache=None) as client:
+            assert (await client.list_tools()).tools
+
+
+@pytest.mark.asyncio
+async def test_server_keeps_serving_when_auto_index_fails(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from mcp_notes import __main__ as main_module  # noqa: PLC0415
+    from mcp_notes.server import mcp  # noqa: PLC0415
+    from mcp_notes.settings import settings  # noqa: PLC0415
+
+    monkeypatch.setattr(settings, "auto_index", True)
+    monkeypatch.setattr(main_module, "get_indexer", AsyncMock(side_effect=RuntimeError("down")))
+
+    async with Client(mcp, cache=None) as client:
+        assert (await client.list_tools()).tools
+
+    assert "Auto-index failed: down" in caplog.text
 
 
 @pytest.mark.asyncio

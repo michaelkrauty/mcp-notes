@@ -40,7 +40,7 @@ class TestNoteIndexerInit:
 
             mock_store.assert_called_once()
             mock_storage.assert_called_once()
-            mock_embedder.assert_called_once()
+            mock_embedder.from_settings.assert_called_once()
 
     def test_init_custom(self, tmp_path):
         """Uses provided components."""

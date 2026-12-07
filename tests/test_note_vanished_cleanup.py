@@ -18,6 +18,7 @@ from qdrant_client import AsyncQdrantClient
 from qdrant_client.models import FieldCondition, Filter, MatchValue
 from vector_core import EmbeddingClient, QdrantStorage
 from vector_core.embeddings.global_vocab import GlobalVocabulary
+from vector_core.settings import clear_service_settings_cache
 from vector_core.settings import settings as vector_settings
 from vector_core.storage.embedding_fragments import is_derived_fragment
 from vector_core.storage.embedding_sources import stored_embedding_text
@@ -382,7 +383,8 @@ async def test_failed_removal_is_unhealthy_and_retried(notes, monkeypatch, caplo
 async def test_shared_collection_removes_only_this_directorys_deleted_notes(
     notes, tmp_path, monkeypatch, caplog, force
 ):
-    monkeypatch.setattr(vector_settings, "collection_name", "shared-knowledge")
+    monkeypatch.setenv("VECTOR_COLLECTION_NAME", "shared-knowledge")
+    clear_service_settings_cache()
     indexer, _ = notes
     store = indexer.note_store
     store.create("Keeper", paragraphs("kept", 2))
@@ -560,7 +562,8 @@ async def test_retained_and_unfinished_notes_are_each_registered_once(notes, mon
 async def test_shared_collection_registers_only_this_directorys_retained_notes(
     notes, tmp_path, monkeypatch, force
 ):
-    monkeypatch.setattr(vector_settings, "collection_name", "shared-knowledge")
+    monkeypatch.setenv("VECTOR_COLLECTION_NAME", "shared-knowledge")
+    clear_service_settings_cache()
     indexer, vocab = notes
     store = indexer.note_store
     keep = store.create("Keeper", paragraphs("kept", 2))
@@ -655,7 +658,8 @@ async def test_migration_keeps_and_rebuilds_with_the_marker(notes):
 
 
 async def test_note_indexed_before_the_marker_is_marked_without_reindexing(notes, monkeypatch):
-    monkeypatch.setattr(vector_settings, "collection_name", "shared-knowledge")
+    monkeypatch.setenv("VECTOR_COLLECTION_NAME", "shared-knowledge")
+    clear_service_settings_cache()
     indexer, _ = notes
     store = indexer.note_store
     store.create("Keeper", paragraphs("kept", 2))

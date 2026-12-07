@@ -35,6 +35,7 @@ EXPECTED_TOOLS = [
     # Health
     "reindex_notes",
     "check_note_health",
+    "get_embedding_status",
     # Glossary
     "add_glossary_entry",
     "lookup_term",

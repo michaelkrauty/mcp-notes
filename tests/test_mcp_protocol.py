@@ -165,7 +165,7 @@ async def test_stdio_entrypoint_supports_modern_and_legacy_wire_protocols(
     params = StdioServerParameters(
         command=str(Path(sys.executable).with_name("mcp-notes")),
         cwd=ROOT,
-        env={"NOTES_AUTO_INDEX": "false"},
+        env={"NOTES_AUTO_INDEX": "false", "VECTOR_EMBEDDING_CONFIG": ""},
     )
 
     async with Client(stdio_client(params), mode=mode, cache=None) as client:
