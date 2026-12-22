@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.5.0] - 2026-12-22
+
+### Added
+
+- `notes` CLI for semantic search, note editing and history, links, tags, categories, glossary entries, facts, source integrity, and all seven note reports. Use `--json` for scripts and `notes skill` for examples.
+- Tag renames, tag merges, and category moves preview affected notes by default. Pass `--apply` to write changes.
+- `notes index` indexes changes on demand. `--force` rebuilds the index. Other CLI commands skip the server's background startup indexing.
+
+### Changed
+
+- The CLI and the MCP server now share the same operations. `notes mcp` runs the existing `mcp-notes` server with unchanged tools and resources.
+
 ## [1.4.0] - 2026-12-07
 
 ### Added

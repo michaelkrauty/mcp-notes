@@ -55,6 +55,13 @@ class GitManager:
         # on different repos concurrently while protecting each repo from corruption
         self._repo_lock = threading.RLock()
 
+    def close(self) -> None:
+        """Release GitPython resources without opening an unused repository."""
+        with self._repo_lock:
+            repo, self._repo = self._repo, None
+            if repo is not None:
+                repo.close()
+
     @property
     def repo(self) -> Repo | None:
         """Get or initialize git repository."""
@@ -452,6 +459,7 @@ __pycache__/
                     note_path,
                 ],
                 cwd=str(self.base_dir),
+                check=False,
                 capture_output=True,
                 text=True,
                 timeout=30,

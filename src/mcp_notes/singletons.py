@@ -4,6 +4,7 @@ Provides thread-safe lazy initialization for all shared resources.
 """
 
 import atexit
+from contextlib import ExitStack
 from typing import Any
 
 from vector_core import (
@@ -201,3 +202,17 @@ def _sync_cleanup() -> None:
 
 # Register cleanup handler
 atexit.register(_sync_cleanup)
+
+
+def cleanup_sync_resources() -> None:
+    """Release CLI-owned stores without initializing any unused singletons."""
+    # Unwind in dependency order. Every close and reset runs even if one raises.
+    with ExitStack() as stack:
+        for singleton in (_git_manager, _glossary_store, _fact_store):
+            stack.callback(singleton.reset)
+            store = singleton.get_if_initialized()
+            if store is not None:
+                stack.callback(store.close)
+        stack.callback(_note_store.reset)
+        stack.callback(_link_resolver.reset)
+        stack.callback(_integrity_manager.reset)

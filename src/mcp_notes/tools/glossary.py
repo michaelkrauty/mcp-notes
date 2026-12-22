@@ -9,12 +9,21 @@ Tools:
 - delete_glossary_entry: Delete an entry
 """
 
-import logging
 import warnings
 
 from pydantic.json_schema import PydanticJsonSchemaWarning
+from vector_core import UNSET, UnsetType
 
-from mcp_notes.tools.mutation import collection_mutation, prepare_collection_mutation
+from mcp_notes.app import mcp
+from mcp_notes.ops import Deps
+from mcp_notes.ops import glossary as _ops
+from mcp_notes.singletons import (
+    get_glossary_indexer,
+    get_glossary_store,
+    get_integrity_manager,
+    get_search,
+)
+from mcp_notes.tools import mutation
 
 # Suppress warning for UNSET sentinel (intentionally non-JSON-serializable)
 warnings.filterwarnings(
@@ -23,76 +32,19 @@ warnings.filterwarnings(
     message=".*UNSET.*",
 )
 
-from vector_core import UNSET, UnsetType, is_set, validate_limit
-from vector_core.errors import ErrorCode, error_response
-from vector_core.glossary import GlossaryNotFoundError, TermExistsError
 
-from mcp_notes.app import mcp
-from mcp_notes.singletons import (
-    get_glossary_indexer,
-    get_glossary_store,
-    get_integrity_manager,
-    get_search,
-)
-
-logger = logging.getLogger(__name__)
-
-
-def _require_text(value: str, field: str) -> dict | None:
-    """Return an INVALID_INPUT error dict if a text field is blank, else None.
-
-    These tools call the GlossaryStore directly (not through vector-core's
-    GlossaryToolHelper), so the store-facing validation has to live here.
-    """
-    if not isinstance(value, str) or not value.strip():
-        return error_response(ErrorCode.INVALID_INPUT, f"{field} must be a non-empty string")
-    return None
-
-
-def _require_alias_texts(aliases: list[str]) -> dict | None:
-    """Return an INVALID_INPUT error dict if any alias is blank or a duplicate
-    after normalization (strip + case-fold), else None.
-
-    Duplicates must be caught before the store touches the database: alias
-    replacement deletes the old aliases first, so a UNIQUE-constraint failure
-    mid-insert would leave the entry partially mutated.
-    """
-    seen: set[str] = set()
-    for alias in aliases:
-        if not isinstance(alias, str) or not alias.strip():
-            return error_response(ErrorCode.INVALID_INPUT, "aliases must not contain empty strings")
-        normalized = alias.strip().lower()
-        if normalized in seen:
-            return error_response(ErrorCode.INVALID_INPUT, f"duplicate alias: {alias.strip()}")
-        seen.add(normalized)
-    return None
-
-
-def _validate_update_inputs(
-    term: str | None,
-    expansion: str | None,
-    definition: str | None,
-    aliases: list[str] | None | UnsetType,
-) -> dict | None:
-    """Validate update_glossary_entry inputs; return an error dict or None.
-
-    None means "leave unchanged" for term/expansion/definition, so only
-    explicit values are checked; aliases use UNSET for "unchanged" and
-    None/[] for "clear", which are valid and stay untouched.
-    """
-    fields = ((term, "term"), (expansion, "expansion"), (definition, "definition"))
-    for value, field in fields:
-        if value is not None:
-            err = _require_text(value, field)
-            if err:
-                return err
-    if is_set(aliases) and aliases is not None:
-        return _require_alias_texts(aliases)
-    return None
+def _deps() -> Deps:
+    # Resolved per call so patches of this module's getters take effect.
+    return Deps(
+        get_glossary_store=get_glossary_store,
+        get_integrity_manager=get_integrity_manager,
+        get_search=get_search,
+        get_glossary_indexer=get_glossary_indexer,
+        mutation_indexer=mutation.get_indexer,
+    )
 
 
 @mcp.tool()
-@collection_mutation
 async def add_glossary_entry(
     term: str,
     expansion: str,
@@ -113,46 +65,14 @@ async def add_glossary_entry(
     Returns:
         Created entry as dict, or error dict for blank/duplicate input
     """
-    for value, field in ((term, "term"), (expansion, "expansion"), (definition, "definition")):
-        err = _require_text(value, field)
-        if err:
-            return err
-    if aliases is not None:
-        err = _require_alias_texts(aliases)
-        if err:
-            return err
-
-    term = term.strip()
-    expansion = expansion.strip()
-    definition = definition.strip()
-    # A blank domain means "no domain", matching update_glossary_entry's
-    # documented "" semantics.
-    domain = domain.strip() if isinstance(domain, str) and domain.strip() else None
-    aliases = [a.strip() for a in aliases] if aliases is not None else None
-
-    store = get_glossary_store()
-
-    try:
-        await prepare_collection_mutation()
-        entry = store.create(
-            term=term,
-            expansion=expansion,
-            definition=definition,
-            domain=domain,
-            aliases=aliases,
-        )
-
-        # Index for search
-        try:
-            indexer = await get_glossary_indexer()
-            await indexer.index_entry(entry.id)
-        except Exception as e:
-            logger.warning(f"Failed to index glossary entry: {e}")
-
-        return entry.to_dict()
-
-    except TermExistsError as e:
-        return error_response(ErrorCode.DUPLICATE, f"Term '{e.term}' already exists")
+    return await _ops.add_glossary_entry(
+        term=term,
+        expansion=expansion,
+        definition=definition,
+        domain=domain,
+        aliases=aliases,
+        deps=_deps(),
+    )
 
 
 @mcp.tool()
@@ -166,12 +86,7 @@ async def lookup_term(term: str) -> dict:
     Returns:
         Glossary entry if found, or error dict
     """
-    store = get_glossary_store()
-    entry = store.lookup(term)
-
-    if entry:
-        return entry.to_dict()
-    return error_response(ErrorCode.GLOSSARY_NOT_FOUND, f"Term not found: {term}")
+    return await _ops.lookup_term(term=term, deps=_deps())
 
 
 @mcp.tool()
@@ -191,22 +106,7 @@ async def search_glossary(
     Returns:
         List of matching entries with relevance scores, or error dict
     """
-    try:
-        search = await get_search()
-        limit = validate_limit(limit, default=10, maximum=100)
-
-        # Search with glossary type filter
-        results = await search.search(
-            query=query,
-            limit=limit,
-            type_filter="glossary",
-            domain=domain,
-        )
-
-        return [r.model_dump(mode="json") for r in results]
-    except Exception as e:
-        logger.warning(f"Glossary search failed: {e}")
-        return error_response(ErrorCode.SERVICE_UNAVAILABLE, f"Search unavailable: {e}")
+    return await _ops.search_glossary(query=query, domain=domain, limit=limit, deps=_deps())
 
 
 @mcp.tool()
@@ -224,15 +124,10 @@ async def list_glossary(
     Returns:
         List of glossary entry summaries
     """
-    store = get_glossary_store()
-    limit = validate_limit(limit, default=50)
-
-    summaries = store.list_all(domain=domain, limit=limit)
-    return [s.to_dict() for s in summaries]
+    return await _ops.list_glossary(domain=domain, limit=limit, deps=_deps())
 
 
 @mcp.tool()
-@collection_mutation
 async def update_glossary_entry(
     term_or_id: str,
     term: str | None = None,
@@ -255,74 +150,18 @@ async def update_glossary_entry(
     Returns:
         Updated entry as dict
     """
-    # Validate provided fields before touching the store.
-    err = _validate_update_inputs(term, expansion, definition, aliases)
-    if err:
-        return err
-    term = term.strip() if term is not None else None
-    expansion = expansion.strip() if expansion is not None else None
-    definition = definition.strip() if definition is not None else None
-    if is_set(domain) and domain is not None:
-        # "" is documented as "clear"; store it as a real NULL.
-        domain = domain.strip() or None
-    if is_set(aliases) and aliases is not None:
-        aliases = [a.strip() for a in aliases]
-
-    store = get_glossary_store()
-
-    # Find entry by term or ID
-    entry = store.find_by_term_or_id(term_or_id)
-    if not entry:
-        return error_response(ErrorCode.GLOSSARY_NOT_FOUND, f"Entry not found: {term_or_id}")
-
-    # Preflight cross-entry alias collisions. GlossaryStore.update() deletes
-    # the entry's old aliases before inserting the new ones, so letting it
-    # discover a collision mid-insert would leave the entry's aliases cleared.
-    if is_set(aliases) and aliases is not None:
-        for alias in aliases:
-            existing = store.lookup(alias)
-            if existing is not None and existing.id != entry.id:
-                return error_response(ErrorCode.DUPLICATE, f"Term '{alias}' already exists")
-
-    try:
-        await prepare_collection_mutation()
-        updated = store.update(
-            entry_id=entry.id,
-            term=term,
-            expansion=expansion,
-            definition=definition,
-            domain=domain,  # UNSET means not provided, None means clear
-            aliases=aliases,  # UNSET means not provided, [] means clear
-        )
-
-        # Re-index
-        try:
-            indexer = await get_glossary_indexer()
-            await indexer.index_entry(updated.id)
-        except Exception as e:
-            logger.warning(f"Failed to re-index glossary entry: {e}")
-
-        # Mark fact sources as modified
-        integrity = get_integrity_manager()
-        try:
-            sources_marked = integrity.mark_glossary_modified(updated.id)
-            if sources_marked > 0:
-                logger.info(
-                    f"Marked {sources_marked} fact sources as modified for glossary {updated.id}"
-                )
-        except Exception as e:
-            logger.warning(f"Failed to mark fact sources as modified: {e}")
-
-        return updated.to_dict()
-
-    except TermExistsError as e:
-        return error_response(ErrorCode.DUPLICATE, f"Term '{e.term}' already exists")
-    except GlossaryNotFoundError:
-        return error_response(ErrorCode.GLOSSARY_NOT_FOUND, f"Entry not found: {term_or_id}")
+    return await _ops.update_glossary_entry(
+        term_or_id=term_or_id,
+        term=term,
+        expansion=expansion,
+        definition=definition,
+        domain=domain,
+        aliases=aliases,
+        deps=_deps(),
+    )
 
 
 @mcp.tool()
-@collection_mutation
 async def delete_glossary_entry(term_or_id: str) -> dict:
     """
     Delete a glossary entry by term or UUID.
@@ -333,34 +172,4 @@ async def delete_glossary_entry(term_or_id: str) -> dict:
     Returns:
         Success status or error
     """
-    store = get_glossary_store()
-    integrity = get_integrity_manager()
-
-    # Find entry by term or ID
-    entry = store.find_by_term_or_id(term_or_id)
-    if not entry:
-        return error_response(ErrorCode.GLOSSARY_NOT_FOUND, f"Entry not found: {term_or_id}")
-
-    term = entry.term
-    entry_id = entry.id
-
-    # Delete
-    await prepare_collection_mutation()
-    store.delete(entry_id)
-
-    # Remove from index
-    try:
-        indexer = await get_glossary_indexer()
-        await indexer.delete_entry_index(entry_id)
-    except Exception as e:
-        logger.warning(f"Failed to remove glossary entry from index: {e}")
-
-    # Mark fact sources as deleted
-    try:
-        sources_marked = integrity.mark_glossary_deleted(entry_id)
-        if sources_marked > 0:
-            logger.info(f"Marked {sources_marked} fact sources as deleted for glossary {entry_id}")
-    except Exception as e:
-        logger.warning(f"Failed to mark fact sources as deleted: {e}")
-
-    return {"success": True, "deleted_term": term, "deleted_id": str(entry_id)}
+    return await _ops.delete_glossary_entry(term_or_id=term_or_id, deps=_deps())

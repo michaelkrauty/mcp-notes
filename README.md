@@ -1,6 +1,6 @@
 # mcp-notes
 
-MCP server for personal knowledge management with semantic search, git versioning, and knowledge graph capabilities.
+Search and manage Markdown notes, a glossary, and a fact graph with the `notes` CLI or the `mcp-notes` MCP server. Both use the same files, git history, and search index.
 
 Supports stateless MCP `2026-07-28` requests and legacy MCP clients from the same stdio server through the official Python SDK v2.
 
@@ -31,6 +31,38 @@ pip install -e mcp-notes/
 ```
 
 ## Quick Start
+
+```bash
+notes new "Planning" -t work --content "Review the release checklist"
+notes "release checklist" -n 5 --json
+notes ls -t work --sort modified
+notes show NOTE_ID --links --history
+notes edit NOTE_ID -F draft.md
+notes status
+```
+
+Search is the default command. `notes meeting notes` and `notes search "meeting notes"` are equivalent. To search for a command name, use `notes -- status`. `--dir PATH` overrides `NOTES_DIR` for note files. It does not relocate the shared glossary or facts databases.
+
+### Command line
+
+| Command | Purpose |
+|---------|---------|
+| `notes [search] QUERY` | Search by meaning and keywords. Filter with `-t TAG` (repeatable), `-c CATEGORY`, `--after DATE`, `--before DATE`, and `-n LIMIT`. |
+| `notes ls`, `show`, `similar` | List, read, and find related notes by UUID. `show --history` includes git commit IDs. |
+| `notes new TITLE`, `edit ID` | Supply Markdown via `--content TEXT`, `-F FILE`, or stdin. Use `--clear-tags` or `--clear-category` to clear metadata. |
+| `notes restore ID VERSION_ID`, `rm ID` | Restore a git version or delete a note. |
+| `notes tags`, `cat` | List tags and categories. `tags rename`, `tags merge`, and `cat mv` preview affected notes unless you pass `--apply`. |
+| `notes gloss`, `facts`, `integrity` | Manage terms and facts, query connections, and check source integrity. |
+| `notes report NAME` | Read `index`, `recent`, `orphans`, `broken-links`, `parse-errors`, `tags`, or `categories`. |
+| `notes status`, `index [--force]` | Inspect health and embedding settings or index changed notes. `--force` rebuilds the index. |
+
+The CLI does not run the server's startup indexing task. Run `notes index` after editing files outside the CLI. For command examples and automation guidance, run `notes skill` or see [SKILL.md](skills/notes/SKILL.md). `notes skill --path` prints its installed location.
+
+Global flags work before or after commands. Use `--json` for one JSON value on stdout, `-q` to suppress informational messages, `-v` or `-vv` for more logging, and `--no-color` for plain output. Errors go to stderr with empty stdout. Exit codes: `0` success (including no matches), `1` runtime failure, `2` invalid usage or input, `130` interrupted.
+
+### MCP server
+
+Run `notes mcp` or keep using the existing `mcp-notes` entry point.
 
 ```bash
 # Register with Claude Code:

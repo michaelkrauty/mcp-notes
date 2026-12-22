@@ -4,12 +4,17 @@ Tools:
 - get_note_links: Get incoming and outgoing links for a note
 """
 
-from uuid import UUID
-
-from vector_core.errors import ErrorCode, error_response
-
 from mcp_notes.app import mcp
+from mcp_notes.ops import Deps
+from mcp_notes.ops import links as _ops
 from mcp_notes.singletons import get_links
+
+
+def _deps() -> Deps:
+    # Resolved per call so patches of this module's getters take effect.
+    return Deps(
+        get_links=get_links,
+    )
 
 
 @mcp.tool()
@@ -23,12 +28,4 @@ async def get_note_links(note_id: str) -> dict:
     Returns:
         NoteLinks with outgoing, incoming (backlinks), and broken links
     """
-    links = get_links()
-
-    try:
-        uuid = UUID(note_id)
-    except ValueError:
-        return error_response(ErrorCode.INVALID_UUID, f"Invalid UUID: {note_id}")
-
-    note_links = links.get_note_links(uuid)
-    return note_links.model_dump(mode="json")
+    return await _ops.get_note_links(note_id=note_id, deps=_deps())
