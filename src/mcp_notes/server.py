@@ -56,6 +56,7 @@ from mcp_notes.app import mcp  # noqa: E402
 # Import tool modules to register tools with mcp instance
 # Note: tools/notes.py contains core note CRUD operations
 from mcp_notes import tools  # noqa: E402, F401
+from mcp_notes.ops import Deps, reports  # noqa: E402
 
 # Re-export tools for backward compatibility with tests
 from mcp_notes.tools.notes import (  # noqa: E402, F401
@@ -120,105 +121,60 @@ from mcp_notes.tools.integrity import (  # noqa: E402, F401
 # ============= MCP Resources =============
 
 
+def _report_deps() -> Deps:
+    return Deps(get_store=get_store, get_links=get_links)
+
+
 @mcp.resource("notes://index")
 async def get_notes_index() -> str:
     """Full index of all notes."""
-    store = get_store()
-
-    summaries = store.list_all()
-    index = NotesIndex(
-        notes=summaries,
-        total=len(summaries),
-        last_indexed=datetime.now(UTC),
+    return json.dumps(
+        await reports.get_notes_index(deps=_report_deps()),
+        ensure_ascii=False,
+        separators=(",", ":"),
     )
-
-    return index.model_dump_json()
 
 
 @mcp.resource("notes://tags")
 async def get_tags_resource() -> str:
     """All tags with counts."""
-    store = get_store()
-
-    tag_counts: dict[str, int] = {}
-    for summary in store.list_all():
-        for tag in summary.tags:
-            tag_counts[tag] = tag_counts.get(tag, 0) + 1
-
-    tags = [
-        TagInfo(name=name, count=count)
-        for name, count in sorted(tag_counts.items())
-    ]
-
-    return json.dumps([t.model_dump(mode="json") for t in tags])
+    return json.dumps(await reports.get_tags(deps=_report_deps()))
 
 
 @mcp.resource("notes://categories")
 async def get_categories_resource() -> str:
     """Category hierarchy with counts."""
-    store = get_store()
-
-    category_counts: dict[str, int] = {}
-    for summary in store.list_all():
-        if summary.category:
-            category_counts[summary.category] = category_counts.get(summary.category, 0) + 1
-
-    categories = [
-        CategoryInfo(path=path, count=count, children=[])
-        for path, count in sorted(category_counts.items())
-    ]
-
-    tree = CategoryTree(categories=categories, total_notes=store.count())
-    return tree.model_dump_json()
+    return json.dumps(
+        await reports.get_categories(deps=_report_deps()), ensure_ascii=False, separators=(",", ":")
+    )
 
 
 @mcp.resource("notes://recent")
 async def get_recent_notes() -> str:
     """Recently modified notes (last 20)."""
-    store = get_store()
-
-    summaries = store.list_all()
-    summaries.sort(key=lambda s: s.modified, reverse=True)
-    recent = summaries[:20]
-
-    return json.dumps([s.model_dump(mode="json") for s in recent])
+    return json.dumps(await reports.get_recent_notes(deps=_report_deps()))
 
 
 @mcp.resource("notes://orphans")
 async def get_orphan_notes() -> str:
     """Notes with no incoming links."""
-    links = get_links()
-
-    orphans = links.get_orphan_notes()
-
-    return json.dumps([o.model_dump(mode="json") for o in orphans])
+    return json.dumps(await reports.get_orphan_notes(deps=_report_deps()))
 
 
 @mcp.resource("notes://broken-links")
 async def get_broken_links_resource() -> str:
     """All broken [[uuid]] references."""
-    links = get_links()
-
-    broken = links.get_all_broken_links()
-
-    return json.dumps([b.model_dump(mode="json") for b in broken])
+    return json.dumps(await reports.get_broken_links(deps=_report_deps()))
 
 
 @mcp.resource("notes://parse-errors")
 async def get_parse_errors_resource() -> str:
     """Notes that failed to parse (corrupted or malformed)."""
-    store = get_store()
+    return json.dumps(await reports.get_parse_errors(deps=_report_deps()))
 
-    # Trigger a listing to detect parse errors
-    store.list_all()
 
-    errors = store.get_parse_errors()
+def main() -> None:
+    """Run the existing stdio entry point without an import cycle."""
+    from mcp_notes.__main__ import main as run  # noqa: PLC0415
 
-    return json.dumps([
-        {
-            "path": str(e.path),
-            "error_type": e.error_type,
-            "message": e.message,
-        }
-        for e in errors
-    ])
+    run()

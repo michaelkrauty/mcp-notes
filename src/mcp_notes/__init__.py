@@ -1,6 +1,6 @@
-"""MCP server for semantic note management."""
+"""CLI and MCP server for semantic note management."""
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 
 def main() -> None:

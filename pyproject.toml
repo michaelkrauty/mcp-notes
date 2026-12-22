@@ -1,7 +1,7 @@
 [project]
 name = "mcp-notes"
-version = "1.4.0"
-description = "MCP server for semantic note management with vector search"
+version = "1.5.0"
+description = "CLI and MCP server for semantic note management with vector search"
 readme = "README.md"
 license = "Apache-2.0"
 authors = [
@@ -43,6 +43,7 @@ dev = [
 ]
 
 [project.scripts]
+notes = "mcp_notes.cli:main"
 mcp-notes = "mcp_notes.__main__:main"
 
 [build-system]
@@ -54,6 +55,9 @@ allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mcp_notes"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"skills/notes/SKILL.md" = "mcp_notes/SKILL.md"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
