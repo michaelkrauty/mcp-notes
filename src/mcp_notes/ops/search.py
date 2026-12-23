@@ -1,6 +1,6 @@
 """Search and list operations for notes.
 
-Tools:
+Operations:
 - search_notes: Hybrid semantic + keyword search
 - list_notes: List notes with filtering
 - find_similar_notes: Find semantically similar notes
@@ -17,16 +17,26 @@ from mcp_notes.storage.slugify import slugify_category_path
 
 
 async def search_notes(
-    query: str,
+    query: str = "",
     limit: int = 10,
     tags: list[str] | None = None,
     category: str | None = None,
     after: str | None = None,
     before: str | None = None,
+    similar_to: str | None = None,
     *,
     deps: Deps = DEFAULT_DEPS,
 ) -> list[dict]:
-    """Hybrid semantic + keyword search across all notes."""
+    """Hybrid semantic + keyword search, or notes similar to a given note."""
+    if similar_to is not None:
+        if query.strip() or any((tags, category, after, before)):
+            return [
+                error_response(
+                    ErrorCode.INVALID_INPUT, "similar_to cannot be combined with query or filters"
+                )
+            ]
+        return await find_similar_notes(note_id=similar_to, limit=limit, deps=deps)
+
     search = await deps.get_search()
     limit = validate_limit(limit, default=10, maximum=100)
 

@@ -1,5 +1,7 @@
 """Integration tests for search engine with real Qdrant and embeddings."""
 
+# ruff: noqa: PLC0415
+
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -184,7 +186,7 @@ class TestFindSimilar:
     @pytest.mark.asyncio
     async def test_find_similar_returns_related(self, indexed_notes):
         """Find similar returns conceptually related notes."""
-        from mcp_notes.server import find_similar_notes
+        from tests.tool_calls import find_similar_notes
 
         # Get the Python guide note ID
         python_note = next(n for n in indexed_notes if "Python Programming" in n["title"])
@@ -198,7 +200,7 @@ class TestFindSimilar:
     @pytest.mark.asyncio
     async def test_find_similar_excludes_self(self, indexed_notes):
         """Find similar excludes the source note."""
-        from mcp_notes.server import find_similar_notes
+        from tests.tool_calls import find_similar_notes
 
         python_note = next(n for n in indexed_notes if "Python Programming" in n["title"])
         note_id = python_note["id"]
@@ -217,7 +219,8 @@ class TestReindexNotes:
     @pytest.mark.asyncio
     async def test_reindex_updates_search(self, integration_notes_dir):
         """Reindex makes new notes searchable."""
-        from mcp_notes.server import create_note, reindex_notes, search_notes
+        from mcp_notes.server import create_note, search_notes
+        from tests.tool_calls import reindex_notes
 
         # Create a note with unique content
         await create_note(
@@ -227,7 +230,7 @@ class TestReindexNotes:
 
         # Force reindex
         status = await reindex_notes()
-        assert status["total_notes"] >= 1
+        assert status["notes"]["total_notes"] >= 1
 
         # Search should find it
         results = await search_notes(query="xyzzy123unique", limit=5)

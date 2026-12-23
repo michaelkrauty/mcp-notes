@@ -1,6 +1,6 @@
 """Note linking operations.
 
-Tools:
+Operations:
 - get_note_links: Get incoming and outgoing links for a note
 """
 

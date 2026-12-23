@@ -1,24 +1,21 @@
-"""Fact graph operations.
+"""Fact graph tools, including source verification."""
 
-Tools:
-- add_fact: Add a new fact (subject-predicate-object triple)
-- add_facts_batch: Batch import multiple facts
-- update_fact: Update an existing fact's metadata
-- delete_fact: Delete a fact
-- query_facts: Query facts by various criteria
-- get_entity: Get all facts involving an entity
-- list_facts: List facts as summaries
-- search_facts: Semantic search across indexed facts
-- index_facts: Index all facts for semantic search
-- find_connections: Find connections between entities
-- get_neighbors: Get immediate neighbors of an entity
-"""
+from typing import Literal
+
+from vector_core.errors import ErrorCode, error_response
 
 from mcp_notes.app import mcp
 from mcp_notes.ops import Deps
 from mcp_notes.ops import facts as _ops
-from mcp_notes.singletons import get_fact_indexer, get_fact_store, get_search
+from mcp_notes.ops import integrity as _integrity
+from mcp_notes.singletons import (
+    get_fact_indexer,
+    get_fact_store,
+    get_integrity_manager,
+    get_search,
+)
 from mcp_notes.tools import mutation
+from mcp_notes.tools.validation import missing_arguments
 
 
 def _deps() -> Deps:
@@ -27,166 +24,61 @@ def _deps() -> Deps:
         get_fact_store=get_fact_store,
         get_search=get_search,
         get_fact_indexer=get_fact_indexer,
+        get_integrity_manager=get_integrity_manager,
         mutation_indexer=mutation.get_indexer,
     )
 
 
 @mcp.tool()
-async def add_fact(
-    subject: str,
-    predicate: str,
-    object: str,
-    subject_type: str = "entity",
-    object_type: str = "entity",
-    context: str | None = None,
-    confidence: float = 1.0,
-    valid_from: str | None = None,
-    valid_to: str | None = None,
-    source_type: str | None = None,
-    source_id: str | None = None,
-    source_path: str | None = None,
-    source_hash: str | None = None,
-    source_location: str | None = None,
-) -> dict:
-    """
-    Add a new fact (subject-predicate-object triple).
-
-    Args:
-        subject: Subject entity name (e.g., "John Smith")
-        predicate: Relationship type (e.g., "works_at", "served_in")
-        object: Object entity name (e.g., "Acme Corp")
-        subject_type: Type of subject (e.g., "person", "organization")
-        object_type: Type of object (e.g., "organization", "military_unit")
-        context: Optional context description (e.g., "as squad leader")
-        confidence: Confidence level 0.0-1.0 (1.0 = verified/manual)
-        valid_from: Start date of validity (ISO format: YYYY-MM-DD)
-        valid_to: End date of validity (ISO format: YYYY-MM-DD)
-        source_type: Source type ("note", "document", "glossary", "manual")
-        source_id: Source UUID (for notes/glossary)
-        source_path: Source path (for documents)
-        source_hash: Content hash (for documents)
-        source_location: Location within source (e.g., "page 3")
-
-    Returns:
-        Created fact as dict
-    """
-    return await _ops.add_fact(
-        subject=subject,
-        predicate=predicate,
-        object=object,
-        subject_type=subject_type,
-        object_type=object_type,
-        context=context,
-        confidence=confidence,
-        valid_from=valid_from,
-        valid_to=valid_to,
-        source_type=source_type,
-        source_id=source_id,
-        source_path=source_path,
-        source_hash=source_hash,
-        source_location=source_location,
-        deps=_deps(),
-    )
-
-
-@mcp.tool()
-async def add_facts_batch(facts: list[dict]) -> dict:
-    """
-    Add multiple facts, committing each newly created fact independently.
-
-    Args:
-        facts: List of fact dicts, each with same fields as add_fact:
-            - subject, predicate, object (required)
-            - subject_type, object_type, context, confidence, valid_from, valid_to
-            - source_type, source_id, source_path, source_hash, source_location
-
-    Returns:
-        Summary dict with added count, duplicates count, and any errors
-    """
-    return await _ops.add_facts_batch(facts=facts, deps=_deps())
-
-
-@mcp.tool()
-async def update_fact(
-    fact_id: str,
-    context: str | None = None,
-    confidence: float | None = None,
-    valid_from: str | None = None,
-    valid_to: str | None = None,
-) -> dict:
-    """
-    Update an existing fact's metadata.
-
-    Note: Subject, predicate, and object are immutable (delete and recreate if needed).
-
-    Args:
-        fact_id: Fact UUID string
-        context: New context description (omit or null leaves it unchanged;
-            pass an empty string "" to set it blank)
-        confidence: New confidence level 0.0-1.0
-        valid_from: New start date in ISO format (omit or null leaves it
-            unchanged; pass an empty string "" to clear it)
-        valid_to: New end date in ISO format (omit or null leaves it
-            unchanged; pass an empty string "" to clear it)
-
-    Returns:
-        Updated fact as dict
-    """
-    return await _ops.update_fact(
-        fact_id=fact_id,
-        context=context,
-        confidence=confidence,
-        valid_from=valid_from,
-        valid_to=valid_to,
-        deps=_deps(),
-    )
-
-
-@mcp.tool()
-async def delete_fact(fact_id: str) -> dict:
-    """
-    Delete a fact and its sources.
-
-    Args:
-        fact_id: Fact UUID string
-
-    Returns:
-        Success status
-    """
-    return await _ops.delete_fact(fact_id=fact_id, deps=_deps())
-
-
-@mcp.tool()
 async def query_facts(
+    query: str | None = None,
     subject: str | None = None,
     predicate: str | None = None,
     object: str | None = None,
+    entity: str | None = None,
+    neighbors_of: str | None = None,
+    connect_from: str | None = None,
+    connect_to: str | None = None,
+    max_depth: int = 3,
     subject_type: str | None = None,
     object_type: str | None = None,
     min_confidence: float | None = None,
     valid_at: str | None = None,
-    limit: int = 50,
-) -> list[dict]:
+    limit: int = 20,
+) -> list[dict] | dict:
     """
-    Query facts by various criteria.
+    Search, filter or traverse facts (subject-predicate-object triples).
+
+    Use only one of query, entity, neighbors_of or connect_from. Without them,
+    the filters are matched exactly (case-insensitive), or all facts are listed.
 
     Args:
-        subject: Filter by subject (case-insensitive)
-        predicate: Filter by predicate (case-insensitive)
-        object: Filter by object (case-insensitive)
-        subject_type: Filter by subject type
-        object_type: Filter by object type
-        min_confidence: Minimum confidence threshold
-        valid_at: Filter by validity date (ISO format: YYYY-MM-DD)
-        limit: Maximum results (1-100, default 50)
-
-    Returns:
-        List of matching facts
+        query: Search by meaning. Does not accept filters
+        subject: Filter by subject
+        predicate: Filter by predicate
+        object: Filter by object
+        entity: Get every fact with this subject or object
+        neighbors_of: Get every entity directly connected to this one
+        connect_from: Find paths from this entity
+        connect_to: Only return paths that end at this entity
+        max_depth: Max facts in a path (1-10)
+        subject_type: Filter by subject type. Also the type of entity,
+            neighbors_of or connect_from
+        object_type: Filter by object type. Also the type of connect_to
+        min_confidence: Minimum confidence (0.0-1.0)
+        valid_at: Valid on this date (YYYY-MM-DD)
+        limit: Max results. Does not apply to entity or neighbors_of
     """
-    return await _ops.query_facts(
+    return await _ops.find_facts(
+        query=query,
         subject=subject,
         predicate=predicate,
         object=object,
+        entity=entity,
+        neighbors_of=neighbors_of,
+        connect_from=connect_from,
+        connect_to=connect_to,
+        max_depth=max_depth,
         subject_type=subject_type,
         object_type=object_type,
         min_confidence=min_confidence,
@@ -197,141 +89,106 @@ async def query_facts(
 
 
 @mcp.tool()
-async def get_entity(name: str, entity_type: str | None = None) -> dict:
-    """
-    Get all facts involving an entity (as subject or object).
-
-    Args:
-        name: Entity name (case-insensitive)
-        entity_type: Optional entity type filter
-
-    Returns:
-        Dict with entity info and related facts
-    """
-    return await _ops.get_entity(name=name, entity_type=entity_type, deps=_deps())
-
-
-@mcp.tool()
-async def list_facts(
-    limit: int = 50,
-    subject_type: str | None = None,
-    object_type: str | None = None,
+async def manage_facts(  # noqa: PLR0911
+    action: Literal["add", "add_batch", "update", "delete", "verify", "revalidate"],
+    fact_id: str | None = None,
+    subject: str | None = None,
     predicate: str | None = None,
-) -> list[dict]:
-    """
-    List facts as lightweight summaries.
-
-    Args:
-        limit: Maximum results (1-100, default 50)
-        subject_type: Filter by subject type
-        object_type: Filter by object type
-        predicate: Filter by predicate
-
-    Returns:
-        List of fact summaries
-    """
-    return await _ops.list_facts(
-        limit=limit,
-        subject_type=subject_type,
-        object_type=object_type,
-        predicate=predicate,
-        deps=_deps(),
-    )
-
-
-@mcp.tool()
-async def search_facts(
-    query: str,
-    limit: int = 10,
-) -> list[dict]:
-    """
-    Semantic search across indexed facts.
-
-    Args:
-        query: Natural language search query
-        limit: Maximum results (1-100, default 10)
-
-    Returns:
-        List of matching facts with scores
-    """
-    return await _ops.search_facts(query=query, limit=limit, deps=_deps())
-
-
-@mcp.tool()
-async def index_facts(
-    force: bool = False,
+    object: str | None = None,
+    subject_type: str = "entity",
+    object_type: str = "entity",
+    context: str | None = None,
+    confidence: float | None = None,
+    valid_from: str | None = None,
+    valid_to: str | None = None,
+    source_type: str | None = None,
+    source_id: str | None = None,
+    source_path: str | None = None,
+    source_hash: str | None = None,
+    source_location: str | None = None,
+    facts: list[dict] | None = None,
+    status: str = "all",
+    limit: int = 50,
 ) -> dict:
     """
-    Index all facts for semantic search.
+    Add, change or delete facts, or check the sources they came from.
+
+    Actions:
+        add: Needs subject, predicate and object
+        add_batch: Needs facts. Each row is committed independently
+        update: Needs fact_id. Changes context, confidence, valid_from or valid_to
+        delete: Needs fact_id
+        verify: Check one fact_id, or get source statistics and facts with stale sources
+        revalidate: Mark sources as current again after checking them. Needs
+            source_id or source_type
 
     Args:
-        force: If True, reindex all facts. If False, only index new facts.
-
-    Returns:
-        Indexing result with counts
+        action: Operation to run
+        fact_id: Fact UUID
+        subject: Subject entity, such as "Ada Lovelace"
+        predicate: Relationship, such as "works_at"
+        object: Object entity
+        subject_type: Subject type, such as "person"
+        object_type: Object type, such as "organization"
+        context: Description of the circumstances ("" clears)
+        confidence: 0.0-1.0 (new facts default to 1.0)
+        valid_from: Start date, YYYY-MM-DD ("" clears)
+        valid_to: End date, YYYY-MM-DD ("" clears)
+        source_type: "note", "document", "glossary" or "manual"
+        source_id: UUID of the source note or glossary entry
+        source_path: Path of the source document
+        source_hash: Content hash of the source document
+        source_location: Location in the source, such as "page 3"
+        facts: Rows for add_batch, with the same fields as add
+        status: Stale sources to verify: "deleted", "modified" or "all"
+        limit: Max stale facts to return
     """
-    return await _ops.index_facts(force=force, deps=_deps())
-
-
-@mcp.tool()
-async def find_connections(
-    source_entity: str,
-    target_entity: str | None = None,
-    source_type: str | None = None,
-    target_type: str | None = None,
-    max_depth: int = 3,
-    limit: int = 10,
-) -> list[dict]:
-    """
-    Find connections between entities using BFS graph traversal.
-
-    Discovers how entities are related through chains of facts.
-
-    Args:
-        source_entity: Starting entity name
-        target_entity: Target entity to find path to (optional)
-                      If None, returns all reachable entities up to max_depth
-        source_type: Type of source entity (optional, for disambiguation)
-        target_type: Type of target entity (optional, for disambiguation)
-        max_depth: Maximum path length (1-10, default 3)
-        limit: Maximum paths to return (1-100, default 10)
-
-    Returns:
-        List of connection paths, each containing:
-        - path: List of facts connecting the entities
-        - entities: List of entity names in the path
-    """
-    return await _ops.find_connections(
-        source_entity=source_entity,
-        target_entity=target_entity,
-        source_type=source_type,
-        target_type=target_type,
-        max_depth=max_depth,
-        limit=limit,
+    if action == "add":
+        if subject is None or predicate is None or object is None:
+            return missing_arguments(action, subject=subject, predicate=predicate, object=object)
+        return await _ops.add_fact(
+            subject=subject,
+            predicate=predicate,
+            object=object,
+            subject_type=subject_type,
+            object_type=object_type,
+            context=context,
+            confidence=1.0 if confidence is None else confidence,
+            valid_from=valid_from,
+            valid_to=valid_to,
+            source_type=source_type,
+            source_id=source_id,
+            source_path=source_path,
+            source_hash=source_hash,
+            source_location=source_location,
+            deps=_deps(),
+        )
+    if action == "add_batch":
+        if facts is None:
+            return missing_arguments(action, facts=facts)
+        return await _ops.add_facts_batch(facts=facts, deps=_deps())
+    if action == "verify":
+        return await _integrity.verify_facts(
+            fact_id=fact_id, status=status, limit=limit, deps=_deps()
+        )
+    if action == "revalidate":
+        return await _integrity.revalidate_fact_sources(
+            source_id=source_id, source_type=source_type, deps=_deps()
+        )
+    if fact_id is None:
+        return missing_arguments(action, fact_id=fact_id)
+    if action == "delete":
+        return await _ops.delete_fact(fact_id=fact_id, deps=_deps())
+    if any(value is not None for value in (subject, predicate, object)):
+        return error_response(
+            ErrorCode.INVALID_INPUT,
+            "subject, predicate and object cannot be updated. Delete the fact and add a new one",
+        )
+    return await _ops.update_fact(
+        fact_id=fact_id,
+        context=context,
+        confidence=confidence,
+        valid_from=valid_from,
+        valid_to=valid_to,
         deps=_deps(),
     )
-
-
-@mcp.tool()
-async def get_neighbors(
-    entity: str,
-    entity_type: str | None = None,
-) -> list[dict]:
-    """
-    Get immediate neighbors of an entity in the fact graph.
-
-    Returns all entities directly connected by a single fact.
-
-    Args:
-        entity: Entity name to get neighbors for
-        entity_type: Type filter (optional, for disambiguation)
-
-    Returns:
-        List of neighbors with:
-        - entity: Neighbor entity name
-        - type: Neighbor entity type
-        - predicate: Relationship predicate
-        - direction: 'outgoing' (entity is subject) or 'incoming' (entity is object)
-        - fact_id: UUID of connecting fact
-    """
-    return await _ops.get_neighbors(entity=entity, entity_type=entity_type, deps=_deps())

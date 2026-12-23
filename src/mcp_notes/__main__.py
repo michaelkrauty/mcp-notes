@@ -11,55 +11,19 @@ logger = logging.getLogger(__name__)
 
 # Expected tools for verification (catches silent import failures)
 EXPECTED_TOOLS = [
-    # Notes CRUD
-    "create_note",
-    "read_note",
-    "update_note",
-    "delete_note",
-    # Search
     "search_notes",
     "list_notes",
-    "find_similar_notes",
-    # Versioning
-    "get_note_history",
-    "restore_note_version",
-    # Links
-    "get_note_links",
-    # Tags
-    "list_tags",
-    "rename_tag",
-    "merge_tags",
-    # Categories
-    "list_categories",
-    "move_category",
-    # Health
-    "reindex_notes",
-    "check_note_health",
-    "get_embedding_status",
-    # Glossary
-    "add_glossary_entry",
-    "lookup_term",
-    "search_glossary",
-    "list_glossary",
-    "update_glossary_entry",
-    "delete_glossary_entry",
-    # Facts
-    "add_fact",
-    "add_facts_batch",
-    "update_fact",
-    "delete_fact",
+    "read_note",
+    "create_note",
+    "update_note",
+    "delete_note",
+    "organize_notes",
+    "query_glossary",
+    "manage_glossary",
     "query_facts",
-    "get_entity",
-    "list_facts",
-    "search_facts",
-    "index_facts",
-    "find_connections",
-    "get_neighbors",
-    # Integrity
-    "get_facts_with_stale_sources",
-    "get_source_statistics",
-    "check_fact_integrity",
-    "revalidate_fact_sources",
+    "manage_facts",
+    "get_status",
+    "index_notes",
 ]
 
 

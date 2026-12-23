@@ -1,6 +1,6 @@
 """Version history operations for notes.
 
-Tools:
+Operations:
 - get_note_history: Get version history from git
 - restore_note_version: Restore a note to a previous version
 """

@@ -1,15 +1,16 @@
-"""Health and maintenance operations for notes.
-
-Tools:
-- reindex_notes: Force reindex all notes
-- check_note_health: Check health of all notes
-- get_embedding_status: Inspect the embedding configuration and index generations
-"""
+"""Status and indexing tools."""
 
 from mcp_notes.app import mcp
 from mcp_notes.ops import Deps
 from mcp_notes.ops import health as _ops
-from mcp_notes.singletons import get_indexer, get_links, get_store
+from mcp_notes.singletons import (
+    get_fact_indexer,
+    get_glossary_indexer,
+    get_indexer,
+    get_links,
+    get_store,
+)
+from mcp_notes.tools import mutation
 
 
 def _deps() -> Deps:
@@ -18,41 +19,30 @@ def _deps() -> Deps:
         get_store=get_store,
         get_links=get_links,
         get_indexer=get_indexer,
+        get_fact_indexer=get_fact_indexer,
+        get_glossary_indexer=get_glossary_indexer,
+        mutation_indexer=mutation.get_indexer,
     )
 
 
 @mcp.tool()
-async def reindex_notes() -> dict:
+async def get_status() -> dict:
     """
-    Force reindex all notes (useful after manual file edits).
+    Report note health and the embedding configuration without changing anything.
 
-    Returns:
-        Index status
+    "health" covers parse errors, broken links and orphan notes. "embedding"
+    covers the settings and index generations. Its matches_active is null when
+    there is no active generation or the dimension is not yet known.
     """
-    return await _ops.reindex_notes(deps=_deps())
+    return await _ops.get_status(deps=_deps())
 
 
 @mcp.tool()
-async def check_note_health() -> dict:
+async def index_notes(force: bool = False) -> dict:
     """
-    Check health of all notes, reporting parse errors and issues.
+    Index notes, facts and glossary entries, such as after editing files externally.
 
-    Returns:
-        Health report with total notes, parse errors, and recommendations
+    Args:
+        force: Rebuild everything instead of only indexing changes
     """
-    return await _ops.check_note_health(deps=_deps())
-
-
-@mcp.tool()
-async def get_embedding_status() -> dict:
-    """
-    Report the embedding configuration and index generations without changing them.
-
-    Never contacts the embedding backend or starts a migration. matches_active
-    is null when there is no active generation or the dimension is not yet known.
-
-    Returns:
-        Embedding settings, document fingerprint, generations, and whether the
-        configured embedding space matches the active generation
-    """
-    return await _ops.get_embedding_status(deps=_deps())
+    return await _ops.index_notes(force=force, deps=_deps())

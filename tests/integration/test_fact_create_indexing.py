@@ -2,7 +2,7 @@
 
 import pytest
 
-from mcp_notes.server import add_fact, add_facts_batch, search_facts
+from tests.tool_calls import add_fact, add_facts_batch, search_facts
 
 from ..conftest import requires_full_stack
 
@@ -25,10 +25,12 @@ async def test_add_fact_is_immediately_semantically_searchable(tmp_notes_dir):
 
 @pytest.mark.asyncio
 async def test_add_facts_batch_indexes_every_created_fact(tmp_notes_dir):
-    result = await add_facts_batch([
-        {"subject": "Velmora", "predicate": "charted", "object": "Asterdeep"},
-        {"subject": "Kintara", "predicate": "founded", "object": "Brindleforge"},
-    ])
+    result = await add_facts_batch(
+        [
+            {"subject": "Velmora", "predicate": "charted", "object": "Asterdeep"},
+            {"subject": "Kintara", "predicate": "founded", "object": "Brindleforge"},
+        ]
+    )
 
     assert result["added"] == 2
     for query in ("Velmora Asterdeep", "Kintara Brindleforge"):

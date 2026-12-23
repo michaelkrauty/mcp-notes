@@ -1,18 +1,10 @@
-"""Glossary management operations.
-
-Tools:
-- add_glossary_entry: Add a new glossary entry
-- lookup_term: Exact lookup by term or alias
-- search_glossary: Semantic search for glossary entries
-- list_glossary: List all glossary entries
-- update_glossary_entry: Update an existing entry
-- delete_glossary_entry: Delete an entry
-"""
+"""Glossary tools."""
 
 import warnings
+from typing import Literal
 
 from pydantic.json_schema import PydanticJsonSchemaWarning
-from vector_core import UNSET, UnsetType
+from vector_core import UNSET, UnsetType, is_set
 
 from mcp_notes.app import mcp
 from mcp_notes.ops import Deps
@@ -24,6 +16,7 @@ from mcp_notes.singletons import (
     get_search,
 )
 from mcp_notes.tools import mutation
+from mcp_notes.tools.validation import missing_arguments
 
 # Suppress warning for UNSET sentinel (intentionally non-JSON-serializable)
 warnings.filterwarnings(
@@ -45,91 +38,30 @@ def _deps() -> Deps:
 
 
 @mcp.tool()
-async def add_glossary_entry(
-    term: str,
-    expansion: str,
-    definition: str,
+async def query_glossary(
+    query: str | None = None,
+    term: str | None = None,
     domain: str | None = None,
-    aliases: list[str] | None = None,
-) -> dict:
+    limit: int = 20,
+) -> list[dict] | dict:
     """
-    Add a new glossary entry.
+    Look up a term, search entries by meaning, or list all entries.
 
     Args:
-        term: Canonical term (e.g., "USAF")
-        expansion: Full expansion (e.g., "United States Air Force")
-        definition: Detailed definition
-        domain: Optional category (e.g., "military", "tech", "finance")
-        aliases: Optional alternative terms that point to this entry
-
-    Returns:
-        Created entry as dict, or error dict for blank/duplicate input
+        query: Search by meaning
+        term: Look up this exact term or alias (case-insensitive). Use it alone
+        domain: Only search or list entries in this domain
+        limit: Max results (up to 100 when searching)
     """
-    return await _ops.add_glossary_entry(
-        term=term,
-        expansion=expansion,
-        definition=definition,
-        domain=domain,
-        aliases=aliases,
-        deps=_deps(),
+    return await _ops.query_glossary(
+        query=query, term=term, domain=domain, limit=limit, deps=_deps()
     )
 
 
 @mcp.tool()
-async def lookup_term(term: str) -> dict:
-    """
-    Exact lookup by term or alias (case-insensitive).
-
-    Args:
-        term: Term to look up (e.g., "usaf", "USAF", "US Air Force")
-
-    Returns:
-        Glossary entry if found, or error dict
-    """
-    return await _ops.lookup_term(term=term, deps=_deps())
-
-
-@mcp.tool()
-async def search_glossary(
-    query: str,
-    domain: str | None = None,
-    limit: int = 10,
-) -> list[dict] | dict:
-    """
-    Semantic search for glossary entries.
-
-    Args:
-        query: Natural language search query
-        domain: Optional domain filter
-        limit: Max results (default 10, max 100)
-
-    Returns:
-        List of matching entries with relevance scores, or error dict
-    """
-    return await _ops.search_glossary(query=query, domain=domain, limit=limit, deps=_deps())
-
-
-@mcp.tool()
-async def list_glossary(
-    domain: str | None = None,
-    limit: int = 50,
-) -> list[dict]:
-    """
-    List all glossary entries with optional domain filter.
-
-    Args:
-        domain: Optional domain filter
-        limit: Max results (default 50, max 100)
-
-    Returns:
-        List of glossary entry summaries
-    """
-    return await _ops.list_glossary(domain=domain, limit=limit, deps=_deps())
-
-
-@mcp.tool()
-async def update_glossary_entry(
-    term_or_id: str,
+async def manage_glossary(
+    action: Literal["add", "update", "delete"],
+    term_or_id: str | None = None,
     term: str | None = None,
     expansion: str | None = None,
     definition: str | None = None,
@@ -137,19 +69,32 @@ async def update_glossary_entry(
     aliases: list[str] | None | UnsetType = UNSET,
 ) -> dict:
     """
-    Update an existing glossary entry. Only provided fields are updated.
+    Add, update or delete a glossary entry.
 
     Args:
-        term_or_id: Term (case-insensitive) or UUID to identify the entry
-        term: New canonical term (optional)
-        expansion: New expansion (optional)
-        definition: New definition (optional)
-        domain: New domain (optional, pass "" or null to clear)
-        aliases: New aliases (optional, pass [] to clear)
-
-    Returns:
-        Updated entry as dict
+        action: add needs term, expansion and definition. update and delete need term_or_id
+        term_or_id: Existing term (case-insensitive), alias or UUID
+        term: Term to add, or the new name when updating
+        expansion: Expanded form, such as "Application Programming Interface"
+        definition: Definition
+        domain: Subject area, such as "software" ("" or null clears)
+        aliases: Alternative terms, replacing existing ones ([] or null clears)
     """
+    if action == "add":
+        if term is None or expansion is None or definition is None:
+            return missing_arguments(action, term=term, expansion=expansion, definition=definition)
+        return await _ops.add_glossary_entry(
+            term=term,
+            expansion=expansion,
+            definition=definition,
+            domain=domain if is_set(domain) else None,
+            aliases=aliases if is_set(aliases) else None,
+            deps=_deps(),
+        )
+    if term_or_id is None:
+        return missing_arguments(action, term_or_id=term_or_id)
+    if action == "delete":
+        return await _ops.delete_glossary_entry(term_or_id=term_or_id, deps=_deps())
     return await _ops.update_glossary_entry(
         term_or_id=term_or_id,
         term=term,
@@ -159,17 +104,3 @@ async def update_glossary_entry(
         aliases=aliases,
         deps=_deps(),
     )
-
-
-@mcp.tool()
-async def delete_glossary_entry(term_or_id: str) -> dict:
-    """
-    Delete a glossary entry by term or UUID.
-
-    Args:
-        term_or_id: Term (case-insensitive) or UUID string
-
-    Returns:
-        Success status or error
-    """
-    return await _ops.delete_glossary_entry(term_or_id=term_or_id, deps=_deps())

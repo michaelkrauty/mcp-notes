@@ -28,8 +28,6 @@ class Deps:
     get_indexer: Callable[[], Awaitable[NoteIndexer]] = singletons.get_indexer
     get_fact_indexer: Callable[[], Awaitable[FactIndexer]] = singletons.get_fact_indexer
     get_glossary_indexer: Callable[[], Awaitable[GlossaryIndexer]] = singletons.get_glossary_indexer
-    # Bulk writes are durable before the subsequent index refresh, which may fail.
-    on_notes_changed: Callable[[], Awaitable[None]] | None = None
     # The MCP mutation guard has its own patchable getter, independent of reindexing.
     mutation_indexer: Callable[[], Awaitable[NoteIndexer]] = singletons.get_indexer
 

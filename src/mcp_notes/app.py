@@ -10,28 +10,8 @@ from contextlib import asynccontextmanager
 
 import anyio
 from mcp.server import MCPServer
-from mcp.server.mcpserver import Context
 
 from mcp_notes import __version__
-
-NOTE_RESOURCE_URIS = (
-    "notes://broken-links",
-    "notes://categories",
-    "notes://index",
-    "notes://orphans",
-    "notes://parse-errors",
-    "notes://recent",
-    "notes://tags",
-)
-
-
-async def notify_note_resources(context: Context | None) -> None:
-    """Notify modern subscribers after a note mutation."""
-    if context is None:
-        return
-
-    for uri in NOTE_RESOURCE_URIS:
-        await context.notify_resource_updated(uri)
 
 
 @asynccontextmanager

@@ -1,27 +1,53 @@
-"""Core note CRUD operations.
+"""Note CRUD tools, including links and version history."""
 
-Tools:
-- create_note: Create a new note with auto-generated UUID
-- read_note: Read a note by its UUID
-- update_note: Update an existing note
-- delete_note: Delete a note
-"""
+from vector_core.errors import ErrorCode, error_response
 
-from mcp.server.mcpserver import Context
-from vector_core.errors import is_error_response
-
-from mcp_notes.app import mcp, notify_note_resources
+from mcp_notes.app import mcp
 from mcp_notes.ops import Deps
 from mcp_notes.ops import notes as _ops
-from mcp_notes.singletons import get_note_service
+from mcp_notes.ops import versioning as _versioning
+from mcp_notes.singletons import get_git, get_indexer, get_links, get_note_service, get_store
 from mcp_notes.tools import mutation
 
 
 def _deps() -> Deps:
     # Resolved per call so patches of this module's getters take effect.
     return Deps(
+        get_store=get_store,
+        get_git=get_git,
+        get_links=get_links,
+        get_indexer=get_indexer,
         get_note_service=get_note_service,
         mutation_indexer=mutation.get_indexer,
+    )
+
+
+@mcp.tool()
+async def read_note(
+    note_id: str,
+    include_links: bool = False,
+    include_history: bool = False,
+    history_limit: int = 10,
+) -> dict:
+    """
+    Read a note by UUID.
+
+    Returns the note itself, or {"note", "links", "history"} with the requested
+    parts when links or history are included. For a deleted note, include_history
+    returns a null "note" and the versions it can be restored from.
+
+    Args:
+        note_id: Note UUID
+        include_links: Add outgoing, incoming and broken links
+        include_history: Add git versions, newest first
+        history_limit: Max versions
+    """
+    return await _ops.read_note(
+        note_id=note_id,
+        include_links=include_links,
+        include_history=include_history,
+        history_limit=history_limit,
+        deps=_deps(),
     )
 
 
@@ -31,40 +57,19 @@ async def create_note(
     content: str,
     tags: list[str] | None = None,
     category: str | None = None,
-    context: Context | None = None,
 ) -> dict:
     """
-    Create a new note with auto-generated UUID.
+    Create a note and return it with its new UUID.
 
     Args:
         title: Note title
-        content: Note body content (markdown)
-        tags: Optional list of tags (lowercase, hyphenated)
-        category: Optional category path (e.g., "work/projects")
-
-    Returns:
-        Created note as dict
+        content: Markdown body. Link other notes with [[uuid]]
+        tags: Tags (lowercase, hyphenated)
+        category: Category path, such as "work/projects"
     """
-    result = await _ops.create_note(
+    return await _ops.create_note(
         title=title, content=content, tags=tags, category=category, deps=_deps()
     )
-    if not is_error_response(result):
-        await notify_note_resources(context)
-    return result
-
-
-@mcp.tool()
-async def read_note(note_id: str) -> dict:
-    """
-    Read a note by its UUID.
-
-    Args:
-        note_id: Note UUID string
-
-    Returns:
-        Note as dict
-    """
-    return await _ops.read_note(note_id=note_id, deps=_deps())
 
 
 @mcp.tool()
@@ -74,42 +79,44 @@ async def update_note(
     content: str | None = None,
     tags: list[str] | None = None,
     category: str | None = None,
-    context: Context | None = None,
+    restore_version: str | None = None,
 ) -> dict:
     """
-    Update an existing note. Only provided fields are updated.
+    Change the supplied fields of a note, or restore an earlier version.
 
     Args:
-        note_id: Note UUID string
-        title: New title (optional, may cause file rename)
-        content: New body content (optional)
-        tags: New tags (optional, pass empty list to clear)
-        category: New category (optional, may cause file move, pass empty string to clear)
-
-    Returns:
-        Updated note as dict
+        note_id: Note UUID
+        title: New title
+        content: New Markdown body, replacing the old one
+        tags: New tags, replacing the old ones ([] clears)
+        category: New category path ("" clears)
+        restore_version: Commit SHA from read_note history. Also recovers a
+            deleted note. Cannot be combined with other fields
     """
-    result = await _ops.update_note(
-        note_id=note_id, title=title, content=content, tags=tags, category=category, deps=_deps()
+    if restore_version is None:
+        return await _ops.update_note(
+            note_id=note_id,
+            title=title,
+            content=content,
+            tags=tags,
+            category=category,
+            deps=_deps(),
+        )
+    if any(value is not None for value in (title, content, tags, category)):
+        return error_response(
+            ErrorCode.INVALID_INPUT, "restore_version cannot be combined with field edits"
+        )
+    return await _versioning.restore_note_version(
+        note_id=note_id, version_id=restore_version, deps=_deps()
     )
-    if not is_error_response(result):
-        await notify_note_resources(context)
-    return result
 
 
 @mcp.tool()
-async def delete_note(note_id: str, context: Context | None = None) -> dict:
+async def delete_note(note_id: str) -> dict:
     """
-    Delete a note. The note is removed from the filesystem and search index,
-    but remains recoverable from git history.
+    Delete a note. It stays recoverable from git history.
 
     Args:
-        note_id: Note UUID string
-
-    Returns:
-        Success status
+        note_id: Note UUID
     """
-    result = await _ops.delete_note(note_id=note_id, deps=_deps())
-    if not is_error_response(result):
-        await notify_note_resources(context)
-    return result
+    return await _ops.delete_note(note_id=note_id, deps=_deps())

@@ -9,9 +9,10 @@ from vector_core.storage.embedding_migration import EmbeddingMigrationError
 import mcp_notes.indexing.migration as migration_module
 from mcp_notes.indexing.indexer import NoteIndexer
 from mcp_notes.search.engine import NoteSearchEngine
-from mcp_notes.server import create_note, get_embedding_status
+from mcp_notes.server import create_note
 from mcp_notes.settings import settings
 from mcp_notes.singletons import get_fact_indexer, get_glossary_indexer, get_indexer
+from tests.tool_calls import get_embedding_status
 
 PROFILES = """
 active = "default"

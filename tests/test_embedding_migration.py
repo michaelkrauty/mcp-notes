@@ -30,7 +30,8 @@ from mcp_notes.search.engine import NoteSearchEngine
 from mcp_notes.settings import settings
 from mcp_notes.storage.filesystem import NoteStore
 from mcp_notes.storage.parser import parse_note
-from mcp_notes.tools import categories, facts, mutation, notes, tags, versioning
+from mcp_notes.tools import facts, health, mutation, notes, organize
+from tests import tool_calls
 
 
 def model(name="new-model", dimension=128, namespace="deployment-1"):
@@ -240,10 +241,10 @@ async def test_restore_reads_current_path_only_after_mutation_lock(monkeypatch):
     git.restore_version.return_value = None
     git.is_note_deleted_at.return_value = False
     monkeypatch.setattr(mutation, "get_indexer", getter)
-    monkeypatch.setattr(versioning, "get_indexer", getter)
-    monkeypatch.setattr(versioning, "get_store", lambda: store)
-    monkeypatch.setattr(versioning, "get_git", lambda: git)
-    await versioning.restore_note_version(str(uuid4()), "version")
+    monkeypatch.setattr(notes, "get_indexer", getter)
+    monkeypatch.setattr(notes, "get_store", lambda: store)
+    monkeypatch.setattr(notes, "get_git", lambda: git)
+    await tool_calls.restore_note_version(str(uuid4()), "version")
     assert not locked
 
 
@@ -468,7 +469,7 @@ async def test_changed_chunk_boundaries_rebuild_complete_unchanged_note(corpus, 
     assert result[generate_point_id(f"note:{note.id}")].payload["source_reindex_pending"]
 
 
-async def test_standalone_fact_index_prepares_note_aware_generation(corpus, monkeypatch):
+async def test_index_covers_facts_and_glossary_in_a_note_aware_generation(corpus, monkeypatch):
     indexer, note = corpus
     indexer.note_store.update(note.id, content="Changed before fact indexing")
 
@@ -480,15 +481,21 @@ async def test_standalone_fact_index_prepares_note_aware_generation(corpus, monk
             "Changed before fact indexing"
             in result[generate_point_id(f"note:{note.id}")].payload["embedding_text"]
         )
-        return {"indexed": 0}
+        return {"total": 0, "indexed": 0}
 
-    monkeypatch.setattr(mutation, "get_indexer", AsyncMock(return_value=indexer))
+    getter = AsyncMock(return_value=indexer)
+    monkeypatch.setattr(mutation, "get_indexer", getter)
+    monkeypatch.setattr(health, "get_indexer", getter)
     monkeypatch.setattr(
-        facts,
+        health,
         "get_fact_indexer",
         AsyncMock(return_value=SimpleNamespace(index_all=index_facts)),
     )
-    assert await facts.index_facts() == {"indexed": 0}
+    glossary = SimpleNamespace(index_all=AsyncMock(return_value=0))
+    monkeypatch.setattr(health, "get_glossary_indexer", AsyncMock(return_value=glossary))
+    result = await health.index_notes()
+    assert result["index_healthy"] is True
+    glossary.index_all.assert_awaited_once_with(force=False)
 
 
 async def test_failed_source_rebuild_does_not_activate_or_change_vocabulary(corpus):
@@ -612,9 +619,9 @@ async def test_single_write_first_handles_dimension_or_deployment_change(
     [
         (notes.delete_note, {"note_id": "invalid"}),
         (notes.update_note, {"note_id": "invalid", "title": "New"}),
-        (versioning.restore_note_version, {"note_id": "invalid", "version_id": "abc"}),
+        (tool_calls.restore_note_version, {"note_id": "invalid", "version_id": "abc"}),
         (
-            facts.add_fact,
+            tool_calls.add_fact,
             {
                 "subject": "A",
                 "predicate": "knows",
@@ -639,7 +646,7 @@ async def test_invalid_effective_fact_range_never_initializes_migration(tmp_path
     getter = AsyncMock(side_effect=AssertionError("must validate before backend access"))
     monkeypatch.setattr(mutation, "get_indexer", getter)
     monkeypatch.setattr(facts, "get_fact_store", lambda: store)
-    result = await facts.update_fact(str(fact.id), valid_to="2026-01-01")
+    result = await tool_calls.update_fact(str(fact.id), valid_to="2026-01-01")
     assert result["error_code"] == "invalid_input"
     getter.assert_not_awaited()
     assert store.read(fact.id).valid_to is None
@@ -647,14 +654,14 @@ async def test_invalid_effective_fact_range_never_initializes_migration(tmp_path
 
 
 @pytest.mark.parametrize(
-    "module,tool,args",
+    "tool,args",
     [
-        (tags, tags.rename_tag, ("old", "new")),
-        (tags, tags.merge_tags, (["old"], "new")),
-        (categories, categories.move_category, ("old", "new")),
+        (tool_calls.rename_tag, ("old", "new")),
+        (tool_calls.merge_tags, (["old"], "new")),
+        (tool_calls.move_category, ("old", "new")),
     ],
 )
-async def test_bulk_source_snapshot_is_taken_under_writer_lock(module, tool, args, monkeypatch):
+async def test_bulk_source_snapshot_is_taken_under_writer_lock(tool, args, monkeypatch):
     locked = False
 
     @asynccontextmanager
@@ -675,9 +682,9 @@ async def test_bulk_source_snapshot_is_taken_under_writer_lock(module, tool, arg
     store.list_all.side_effect = snapshot
     getter = AsyncMock(return_value=indexer)
     monkeypatch.setattr(mutation, "get_indexer", getter)
-    monkeypatch.setattr(module, "get_indexer", getter)
-    monkeypatch.setattr(module, "get_store", lambda: store)
-    monkeypatch.setattr(module, "get_git", MagicMock())
+    monkeypatch.setattr(organize, "get_indexer", getter)
+    monkeypatch.setattr(organize, "get_store", lambda: store)
+    monkeypatch.setattr(organize, "get_git", MagicMock())
     assert await tool(*args) == {"updated_count": 0}
     assert not locked
 

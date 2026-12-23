@@ -34,23 +34,18 @@ from mcp_notes.indexing.chunker import chunk_note, generate_note_summary
 from mcp_notes.indexing.indexer import NOTES_CODEBASE_ID, NoteIndexer
 from mcp_notes.indexing.migration import ensure_notes_collection
 from mcp_notes.search.engine import NoteSearchEngine
-from mcp_notes.server import (
-    create_note,
-    delete_note,
-    get_git,
-    get_indexer,
-    get_note_history,
-    get_store,
-    merge_tags,
-    move_category,
-    rename_tag,
-    restore_note_version,
-    update_note,
-)
+from mcp_notes.server import create_note, delete_note, get_git, get_indexer, get_store, update_note
 from mcp_notes.services.note_service import NoteService
 from mcp_notes.singletons import get_note_service
 from mcp_notes.storage.filesystem import NoteStore
 from mcp_notes.storage.git import GitManager
+from tests.tool_calls import (
+    get_note_history,
+    merge_tags,
+    move_category,
+    rename_tag,
+    restore_note_version,
+)
 
 DIM = 128
 

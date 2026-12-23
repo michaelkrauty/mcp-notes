@@ -19,49 +19,24 @@ _OPERATIONS = {
     "new": ("notes", "create_note"),
     "edit": ("notes", "update_note"),
     "rm": ("notes", "delete_note"),
-    "similar": ("search", "find_similar_notes"),
     "restore": ("versioning", "restore_note_version"),
+    "tags": ("tags", "list_tags"),
+    "tags ls": ("tags", "list_tags"),
+    "tags rename": ("tags", "rename_tag"),
+    "tags merge": ("tags", "merge_tags"),
+    "cat": ("categories", "list_categories"),
+    "cat ls": ("categories", "list_categories"),
+    "cat mv": ("categories", "move_category"),
+    "gloss": ("glossary", "query_glossary"),
+    "gloss set": ("glossary", "set_glossary_entry"),
+    "gloss rm": ("glossary", "delete_glossary_entry"),
+    "facts": ("facts", "find_facts"),
+    "facts add": ("facts", "add_fact"),
+    "facts edit": ("facts", "update_fact"),
+    "facts rm": ("facts", "delete_fact"),
+    "facts verify": ("integrity", "verify_facts"),
+    "status": ("health", "get_status"),
     "index": ("health", "index_notes"),
-}
-_GROUPS = {
-    "tags": {"ls": "list_tags", "rename": "rename_tag", "merge": "merge_tags"},
-    "cat": {"ls": "list_categories", "mv": "move_category"},
-    "gloss": {
-        "ls": "list_glossary",
-        "lookup": "lookup_term",
-        "search": "search_glossary",
-        "add": "add_glossary_entry",
-        "update": "update_glossary_entry",
-        "rm": "delete_glossary_entry",
-    },
-    "facts": {
-        "add": "add_fact",
-        "add-batch": "add_facts_batch",
-        "update": "update_fact",
-        "rm": "delete_fact",
-        "query": "query_facts",
-        "entity": "get_entity",
-        "ls": "list_facts",
-        "search": "search_facts",
-        "index": "index_facts",
-        "connections": "find_connections",
-        "neighbors": "get_neighbors",
-    },
-    "integrity": {
-        "stale": "get_facts_with_stale_sources",
-        "stats": "get_source_statistics",
-        "check": "check_fact_integrity",
-        "revalidate": "revalidate_fact_sources",
-    },
-    "report": {
-        "index": "get_notes_index",
-        "recent": "get_recent_notes",
-        "orphans": "get_orphan_notes",
-        "broken-links": "get_broken_links",
-        "parse-errors": "get_parse_errors",
-        "tags": "get_tags",
-        "categories": "get_categories",
-    },
 }
 
 _HELP = {
@@ -71,26 +46,37 @@ _HELP = {
     "new": "Create a note from text, a file or stdin",
     "edit": "Change only the supplied fields of a note",
     "rm": "Delete a note, retaining its git history",
-    "similar": "Find similar notes",
     "restore": "Restore a version from git history",
     "tags": "List tags, preview or apply a rename or merge",
     "cat": "List categories, preview or apply a move",
-    "gloss": "Manage glossary entries and aliases",
-    "facts": "Manage and query the fact graph",
-    "integrity": "Check and revalidate fact sources",
-    "report": "Read a note resource, such as broken-links or recent",
+    "gloss": "List, search, set or remove glossary entries",
+    "facts": "List, search, traverse, change or verify facts",
     "status": "Show note health and embedding configuration",
-    "index": "Index changed notes, or rebuild with --force",
+    "index": "Index changed notes, facts and glossary entries",
     "mcp": "Start the stdio MCP server",
     "skill": "Print the bundled skill or its path",
 }
 COMMANDS = frozenset(_HELP)
+# Any other word after these commands starts a query.
+_SUBCOMMANDS = {
+    "gloss": {"set": "Update an entry or create it", "rm": "Remove an entry"},
+    "facts": {
+        "add": "Add one fact, or a JSON array with -F",
+        "edit": "Change context, confidence or dates",
+        "rm": "Remove a fact",
+        "verify": "Check or revalidate fact sources",
+    },
+}
 _GLOBAL_FLAGS = frozenset("--quiet --verbose --json --no-color --help --version".split())
-_SEARCH_VALUES = frozenset("--limit --tag --category --after --before".split())
+_QUERY_VALUES = frozenset(
+    "--dir --limit --tag --category --after --before --similar --domain --subject --predicate "
+    "--object --subject-type --object-type --min-confidence --valid-at --entity --entity-type "
+    "--neighbors --from --to --max-depth".split()
+)
 
 
-def route_argv(argv: Sequence[str]) -> list[str]:
-    """Only global options can precede a command. Search flags start a query."""
+def _global_prefix(argv: Sequence[str]) -> int:
+    """Count the leading arguments that are global options or their values."""
     i = 0
     while i < len(argv):
         arg = argv[i]
@@ -98,16 +84,29 @@ def route_argv(argv: Sequence[str]) -> list[str]:
             i += 2
         elif arg in _GLOBAL_FLAGS or arg.startswith("--dir=") or re.fullmatch(r"-[qvh]+", arg):
             i += 1
-        elif arg == "search":
-            return [*argv[:i], "search", *_partition_search(argv[i + 1 :])]
-        elif arg in COMMANDS:
-            return list(argv)
         else:
-            return ["search", *_partition_search(argv)]
-    return list(argv)
+            return i
+    return len(argv)
 
 
-def _partition_search(rest: Sequence[str]) -> list[str]:
+def route_argv(argv: Sequence[str]) -> list[str]:
+    """Only global options can precede a command. Search flags start a query."""
+    i = _global_prefix(argv)
+    if i == len(argv):
+        return list(argv)
+    command, rest = argv[i], argv[i + 1 :]
+    if command in _SUBCOMMANDS:
+        j = _global_prefix(rest)
+        if j < len(rest) and rest[j] in _SUBCOMMANDS[command]:
+            return [*argv[:i], f"{command} {rest[j]}", *rest[:j], *rest[j + 1 :]]
+    elif command in COMMANDS and command != "search":
+        return list(argv)
+    elif command != "search":
+        return ["search", *_partition_query(argv)]
+    return [*argv[:i], command, *_partition_query(rest)]
+
+
+def _partition_query(rest: Sequence[str]) -> list[str]:
     """Gather options before --, keeping filters like -tag:archive in the query."""
     opts: list[str] = []
     words: list[str] = []
@@ -120,9 +119,7 @@ def _partition_search(rest: Sequence[str]) -> list[str]:
         if arg.startswith("-") and arg != "-" and not arg.startswith("-tag:"):
             opts.append(arg)
             # -qn takes the next token; -qn5 already contains its value.
-            takes_value = (
-                arg == "--dir" or arg in _SEARCH_VALUES or re.fullmatch(r"-[qvh]*[ntc]", arg)
-            )
+            takes_value = arg in _QUERY_VALUES or re.fullmatch(r"-[qvh]*[ntc]", arg)
             if takes_value and i + 1 < len(rest) and rest[i + 1] != "--":
                 i += 1
                 opts.append(rest[i])
@@ -175,7 +172,7 @@ def _positive_int(value: str) -> int:
     return number
 
 
-def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0912, PLR0915
+def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915
     p = ArgumentParser(
         prog="notes",
         allow_abbrev=False,
@@ -186,13 +183,17 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0912, PLR0915
     subs = p.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
     def command(name: str, level: int = 1, parent: Any = subs) -> argparse.ArgumentParser:
+        listed = {"help": _HELP[name]} if level == 1 and name in _HELP else {}
         sub = parent.add_parser(
-            name, help=_HELP.get(name) if level == 1 else None, allow_abbrev=False
+            name,
+            allow_abbrev=False,
+            formatter_class=argparse.RawDescriptionHelpFormatter,
+            **listed,
         )
         _add_global_options(sub, level=level)
         return sub  # type: ignore[no-any-return]
 
-    def opts(sub: argparse.ArgumentParser, *names: str) -> None:
+    def opts(sub: Any, *names: str) -> None:
         for name in names:
             if name == "limit":
                 sub.add_argument("-n", "--limit", type=_positive_int)
@@ -202,22 +203,35 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0912, PLR0915
                 sub.add_argument("-c", "--category")
             elif name in ("confidence", "min_confidence"):
                 sub.add_argument("--" + name.replace("_", "-"), type=float)
-            elif name == "max_depth":
-                sub.add_argument("--max-depth", type=_positive_int)
             else:
                 sub.add_argument("--" + name.replace("_", "-"))
 
+    def query_group(name: str) -> argparse.ArgumentParser:
+        sub = command(name)
+        sub.add_argument("query", nargs="*")
+        lines = [f"  {name} {child:<7} {text}" for child, text in _SUBCOMMANDS[name].items()]
+        example = next(iter(_SUBCOMMANDS[name]))
+        sub.epilog = "\n".join(
+            ["subcommands:", *lines, "", f"Use 'notes {name} -- {example}' to search for a name."]
+        )
+        return sub
+
     s = command("search")
-    s.add_argument("query", nargs="+")
+    s.add_argument("query", nargs="*")
     opts(s, "limit", "tags", "category", "after", "before")
+    s.add_argument(
+        "--similar", dest="similar_to", metavar="NOTE_ID", help="Find similar notes instead"
+    )
     s = command("ls")
     opts(s, "tags", "category", "limit")
     s.add_argument("--sort", dest="sort_by", choices=["modified", "created", "title"])
     s = command("show")
     s.add_argument("note_id")
-    s.add_argument("--links", action="store_true")
-    s.add_argument("--history", action="store_true")
-    opts(s, "limit")
+    s.add_argument("--links", dest="include_links", action="store_true")
+    s.add_argument("--history", dest="include_history", action="store_true")
+    s.add_argument(
+        "-n", "--limit", dest="history_limit", type=_positive_int, help="Max history entries"
+    )
     for name in ("new", "edit"):
         s = command(name)
         s.add_argument("title" if name == "new" else "note_id")
@@ -229,104 +243,91 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0912, PLR0915
         g.add_argument("--content")
         if name == "edit":
             tags = s.add_mutually_exclusive_group()
-            tags.add_argument("-t", "--tag", dest="tags", action="append")
+            opts(tags, "tags")
             tags.add_argument("--clear-tags", action="store_true")
             category = s.add_mutually_exclusive_group()
-            category.add_argument("-c", "--category")
+            opts(category, "category")
             category.add_argument("--clear-category", action="store_true")
         else:
             opts(s, "tags", "category")
-    for name in ("rm", "similar", "restore"):
-        s = command(name)
-        s.add_argument("note_id")
-        if name == "similar":
-            opts(s, "limit")
-        if name == "restore":
-            s.add_argument("version_id")
-    for group, names in _GROUPS.items():
-        s = command(group)
-        children = s.add_subparsers(dest="action", required=group in ("integrity", "report"))
-        for name in names:
-            c = command(name, 2, children)
-            positions = {
-                ("tags", "rename"): ("old_tag", "new_tag"),
-                ("tags", "merge"): ("source_tags",),
-                ("cat", "mv"): ("old_path", "new_path"),
-                ("gloss", "lookup"): ("term",),
-                ("gloss", "search"): ("query",),
-                ("gloss", "add"): ("term", "expansion", "definition"),
-                ("gloss", "update"): ("term_or_id",),
-                ("gloss", "rm"): ("term_or_id",),
-                ("facts", "add"): ("subject", "predicate", "object"),
-                ("facts", "add-batch"): ("file",),
-                ("facts", "update"): ("fact_id",),
-                ("facts", "rm"): ("fact_id",),
-                ("facts", "entity"): ("name",),
-                ("facts", "search"): ("query",),
-                ("facts", "connections"): ("source_entity",),
-                ("facts", "neighbors"): ("entity",),
-                ("integrity", "check"): ("fact_id",),
-            }.get((group, name), ())
-            for pos in positions:
-                if pos == "file":
-                    c.add_argument(
-                        pos, nargs="?", default="-", help="JSON array file (default: stdin)"
-                    )
-                else:
-                    c.add_argument(pos, nargs="+" if pos == "source_tags" else None)
-            if (group, name) in (("tags", "rename"), ("tags", "merge"), ("cat", "mv")):
-                c.add_argument(
-                    "--apply", action="store_true", help="Write changes (default: preview)"
-                )
-            if (group, name) == ("tags", "merge"):
-                c.add_argument("--into", dest="target_tag", required=True)
-            if group == "gloss":
-                if name in ("ls", "search"):
-                    opts(c, "domain", "limit")
-                if name in ("add", "update"):
-                    if name == "update":
-                        opts(c, "term", "expansion", "definition")
-                        domain = c.add_mutually_exclusive_group()
-                        domain.add_argument("--domain")
-                        domain.add_argument("--clear-domain", action="store_true")
-                        aliases = c.add_mutually_exclusive_group()
-                        aliases.add_argument("--alias", dest="aliases", action="append")
-                        aliases.add_argument("--clear-aliases", action="store_true")
-                    else:
-                        opts(c, "domain")
-                        c.add_argument("--alias", dest="aliases", action="append")
-            if group == "facts":
-                fields = {
-                    "add": (
-                        "subject_type object_type context confidence valid_from valid_to "
-                        "source_type source_id source_path source_hash source_location"
-                    ),
-                    "update": "context confidence valid_from valid_to",
-                    "query": (
-                        "subject predicate object subject_type object_type "
-                        "min_confidence valid_at limit"
-                    ),
-                    "entity": "entity_type",
-                    "ls": "limit subject_type object_type predicate",
-                    "search": "limit",
-                    "connections": "target_entity source_type target_type max_depth limit",
-                    "neighbors": "entity_type",
-                }.get(name, "").split()
-                opts(c, *fields)
-                if name == "index":
-                    c.add_argument("--force", action="store_true")
-            if group == "integrity":
-                opts(
-                    c,
-                    *{"stale": ("status", "limit"), "revalidate": ("source_id", "source_type")}.get(
-                        name, ()
-                    ),
-                )
-            if group == "report" and name == "recent":
-                opts(c, "limit")
+    s = command("rm")
+    s.add_argument("note_id")
+    s = command("restore")
+    s.add_argument("note_id")
+    s.add_argument("version_id")
+
+    bulk = []
+    children = command("tags").add_subparsers(dest="action", metavar="ls|rename|merge")
+    command("ls", 2, children)
+    bulk.append(s := command("rename", 2, children))
+    s.add_argument("old_tag")
+    s.add_argument("new_tag")
+    bulk.append(s := command("merge", 2, children))
+    s.add_argument("source_tags", nargs="+")
+    s.add_argument("--into", dest="target_tag", required=True)
+    children = command("cat").add_subparsers(dest="action", metavar="ls|mv")
+    command("ls", 2, children)
+    bulk.append(s := command("mv", 2, children))
+    s.add_argument("old_path")
+    s.add_argument("new_path")
+    for s in bulk:
+        s.add_argument("--apply", action="store_true", help="Write changes (default: preview)")
+
+    s = query_group("gloss")
+    s.add_argument("--exact", action="store_true", help="Look up an exact term or alias")
+    opts(s, "domain", "limit")
+    s = command("gloss set")
+    s.add_argument("term_or_id")
+    s.add_argument("text", nargs="*", metavar="EXPANSION DEFINITION")
+    s.epilog = "Changes only the supplied fields. A new entry needs an expansion and a definition."
+    s.add_argument("--term", help="Rename an existing entry")
+    opts(s, "expansion", "definition")
+    domain = s.add_mutually_exclusive_group()
+    opts(domain, "domain")
+    domain.add_argument("--clear-domain", action="store_true")
+    aliases = s.add_mutually_exclusive_group()
+    aliases.add_argument("--alias", dest="aliases", action="append")
+    aliases.add_argument("--clear-aliases", action="store_true")
+    s = command("gloss rm")
+    s.add_argument("term_or_id")
+
+    s = query_group("facts")
+    opts(s, "subject", "predicate", "object", "subject_type", "object_type")
+    opts(s, "min_confidence", "valid_at", "limit")
+    s.add_argument("--entity", metavar="NAME", help="Facts with this subject or object")
+    s.add_argument("--entity-type", help="Type for --entity or --neighbors")
+    s.add_argument("--neighbors", dest="neighbors_of", metavar="ENTITY")
+    s.add_argument("--from", dest="connect_from", metavar="ENTITY", help="Find paths from ENTITY")
+    s.add_argument("--to", dest="connect_to", metavar="TARGET", help="End of the paths")
+    s.add_argument("--max-depth", type=_positive_int, help="Max facts in a path (default: 3)")
+    s = command("facts add")
+    s.add_argument("triple", nargs="*", metavar="SUBJECT PREDICATE OBJECT")
+    s.add_argument("-F", "--file", help="Read a JSON array of facts from FILE (- for stdin)")
+    opts(s, "subject_type", "object_type", "context", "confidence", "valid_from", "valid_to")
+    opts(s, "source_type", "source_id", "source_path", "source_hash", "source_location")
+    s = command("facts edit")
+    s.add_argument("fact_id")
+    opts(s, "context", "confidence", "valid_from", "valid_to")
+    s = command("facts rm")
+    s.add_argument("fact_id")
+    s = command("facts verify")
+    s.add_argument("fact_id", nargs="?")
+    s.add_argument(
+        "--stale",
+        dest="status",
+        nargs="?",
+        const="all",
+        choices=["modified", "deleted", "all"],
+        help="Which stale facts to list (default: all)",
+    )
+    s.add_argument(
+        "--revalidate", action="store_true", help="Mark the selected sources as current again"
+    )
+    opts(s, "source_id", "source_type", "limit")
+
     command("status")
     s = command("index")
-    s.add_argument("--force", action="store_true")
+    s.add_argument("--force", action="store_true", help="Rebuild instead of indexing changes")
     command("mcp")
     s = command("skill")
     s.add_argument("--path", action="store_true")
@@ -388,49 +389,100 @@ def _note_input(args: argparse.Namespace) -> None:
 
 def _prepare_input(args: argparse.Namespace) -> None:
     """Read before asyncio.run so the first Ctrl-C interrupts blocking stdin."""
-    from datetime import date  # noqa: PLC0415
-
     try:
         if args.command in ("new", "edit"):
             _note_input(args)
-        elif args.command == "facts" and args.action == "add-batch":
-            args.facts = json.loads(_read_file(args.file))
-            if not isinstance(args.facts, list) or not all(isinstance(f, dict) for f in args.facts):
-                raise UsageError("batch must be a JSON array of fact objects")
-        elif args.command in ("gloss", "facts") and args.action == "update":
-            if not _arguments(args).keys() - {"term_or_id", "fact_id"}:
+        elif args.command in ("search", "gloss", "facts"):
+            _query_input(args)
+        elif args.command == "facts add":
+            _fact_input(args)
+        elif args.command == "gloss set":
+            if args.text:
+                if len(args.text) != 2 or args.expansion or args.definition:
+                    raise UsageError("provide EXPANSION and DEFINITION once each")
+                args.expansion, args.definition = args.text
+            if not _arguments(args).keys() - {"term_or_id"}:
+                raise UsageError("provide at least one field to set")
+        elif args.command == "facts edit":
+            if not _arguments(args).keys() - {"fact_id"}:
                 raise UsageError("provide at least one field to update")
-        elif args.command == "show" and args.limit is not None and not args.history:
+        elif args.command == "facts verify":
+            _check_verify(args)
+        elif args.command == "show" and args.history_limit and not args.include_history:
             raise UsageError("show -n requires --history")
-        elif args.command == "search":
-            args.query = " ".join(args.query)
-            if not args.query.strip():
-                raise UsageError("provide a non-empty search query")
-            for value in (args.after, args.before):
-                if value is not None:
-                    date.fromisoformat(value)
     except (ValueError, OSError) as exc:
         # Includes JSONDecodeError and UnicodeDecodeError, but not backend errors.
         raise UsageError(str(exc)) from exc
 
 
+def _query_input(args: argparse.Namespace) -> None:
+    from datetime import date  # noqa: PLC0415
+
+    words = args.query
+    args.query = " ".join(words) if words else None
+    if words and not args.query.strip():
+        raise UsageError("provide a non-empty query")
+    if args.command == "search":
+        if args.query is None and args.similar_to is None:
+            raise UsageError("provide a search query, or use 'notes ls' to list notes")
+        for value in (args.after, args.before):
+            if value is not None:
+                date.fromisoformat(value)
+    elif args.command == "gloss" and args.exact:
+        if args.query is None:
+            raise UsageError("--exact requires a term")
+        args.term, args.query = args.query, None
+    elif args.command == "facts":
+        entity = args.entity is not None or args.neighbors_of is not None
+        if entity and args.limit is not None:
+            raise UsageError("-n cannot be combined with --entity or --neighbors")
+        if args.entity_type is not None:
+            if not entity or args.subject_type is not None:
+                raise UsageError("--entity-type only applies to --entity or --neighbors")
+            args.subject_type = args.entity_type
+        if args.max_depth is not None and args.connect_from is None:
+            raise UsageError("--max-depth requires --from")
+
+
+def _fact_input(args: argparse.Namespace) -> None:
+    if args.file is None:
+        if len(args.triple) != 3:
+            raise UsageError("provide SUBJECT PREDICATE OBJECT, or -F FILE")
+        args.subject, args.predicate, args.object = args.triple
+        return
+    if args.triple or _arguments(args):
+        raise UsageError("-F cannot be combined with other fact fields")
+    args.facts = json.loads(_read_file(args.file))
+    if not isinstance(args.facts, list) or not all(isinstance(f, dict) for f in args.facts):
+        raise UsageError("batch must be a JSON array of fact objects")
+
+
+def _check_verify(args: argparse.Namespace) -> None:
+    listing = args.status is not None or args.limit is not None
+    if args.revalidate:
+        if args.fact_id is not None or listing:
+            raise UsageError("--revalidate only accepts --source-id and --source-type")
+    elif args.source_id is not None or args.source_type is not None:
+        raise UsageError("--source-id and --source-type require --revalidate")
+    elif args.fact_id is not None and listing:
+        raise UsageError("--stale and -n cannot be combined with a fact ID")
+
+
 _CLI_ONLY = frozenset(
-    "command action json quiet verbose verbose_1 verbose_2 no_color dir file apply links history "
-    "clear_tags clear_category clear_domain clear_aliases".split()
+    "command action json quiet verbose verbose_1 verbose_2 no_color dir file apply exact text "
+    "triple entity_type revalidate clear_tags clear_category clear_domain clear_aliases".split()
 )
 
 
 def _arguments(args: argparse.Namespace) -> dict[str, Any]:
     """Preserve omitted operation defaults, especially UNSET versus explicit null."""
     values = {k: v for k, v in vars(args).items() if k not in _CLI_ONLY and v is not None}
-    if args.command == "show":
-        values.pop("limit", None)
     if args.command == "edit":
         if args.clear_tags:
             values["tags"] = []
         if args.clear_category:
             values["category"] = ""
-    if args.command == "gloss" and args.action == "update":
+    if args.command == "gloss set":
         if args.clear_domain:
             values["domain"] = None
         if args.clear_aliases:
@@ -463,28 +515,14 @@ async def _call(module: str, function: str, **kwargs: Any) -> Any:
 async def _execute(args: argparse.Namespace) -> Any:
     from mcp_notes import singletons  # noqa: PLC0415
 
+    action = getattr(args, "action", None)
+    module, function = _OPERATIONS[f"{args.command} {action}" if action else args.command]
+    if args.command == "facts add" and args.file is not None:
+        function = "add_facts_batch"
+    elif args.command == "facts verify" and args.revalidate:
+        function = "revalidate_fact_sources"
     try:
-        cmd = args.command
-        if cmd == "status":
-            return {
-                "health": await _call("health", "check_note_health"),
-                "embedding": await _call("health", "get_embedding_status"),
-            }
-        if cmd in _GROUPS:
-            module = {"cat": "categories", "gloss": "glossary", "report": "reports"}.get(cmd, cmd)
-            function = _GROUPS[cmd][args.action or "ls"]
-        else:
-            module, function = _OPERATIONS[cmd]
-        result = await _call(module, function, **_arguments(args))
-        if cmd == "show" and (args.links or args.history):
-            result = {"note": result}
-            if args.links:
-                result["links"] = await _call("links", "get_note_links", note_id=args.note_id)
-            if args.history:
-                result["history"] = await _call(
-                    "versioning", "get_note_history", note_id=args.note_id, limit=args.limit or 10
-                )
-        return result
+        return await _call(module, function, **_arguments(args))
     finally:
         try:
             await singletons.cleanup_async_resources()

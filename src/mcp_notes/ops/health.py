@@ -1,9 +1,10 @@
 """Health and maintenance operations for notes.
 
-Tools:
-- reindex_notes: Force reindex all notes
+Operations:
+- index_notes: Index notes, facts and glossary entries
 - check_note_health: Check health of all notes
 - get_embedding_status: Inspect the embedding configuration and index generations
+- get_status: Combine note health and embedding status
 """
 
 from typing import Any
@@ -11,20 +12,27 @@ from typing import Any
 from vector_core import list_embedding_generations
 
 from mcp_notes.ops._deps import DEFAULT_DEPS, Deps
+from mcp_notes.ops._mutation import collection_mutation, prepare_collection_mutation
 from mcp_notes.settings import settings
 
-
-async def reindex_notes(*, deps: Deps = DEFAULT_DEPS) -> dict:
-    """Force reindex all notes (useful after manual file edits)."""
-    return await index_notes(force=True, deps=deps)
+MAX_ORPHAN_DETAILS = 20
 
 
+@collection_mutation
 async def index_notes(force: bool = False, *, deps: Deps = DEFAULT_DEPS) -> dict:
-    """Update the index incrementally unless a full rebuild was requested."""
-    indexer = await deps.get_indexer()
-
-    status = await indexer.index_all(force=force)
-    return status.model_dump(mode="json")
+    """Index notes, facts and glossary entries, incrementally unless forced."""
+    # Hold one lock across all three passes so they target the same generation.
+    await prepare_collection_mutation(deps.mutation_indexer)
+    notes = await (await deps.get_indexer()).index_all(force=force)
+    facts = await (await deps.get_fact_indexer()).index_all(force=force)
+    entries = await (await deps.get_glossary_indexer()).index_all(force=force)
+    return {
+        "notes": notes.model_dump(mode="json"),
+        "facts": facts,
+        "glossary": {"indexed": entries},
+        # The fact indexer skips failed facts; only a full pass can count them.
+        "index_healthy": notes.index_healthy and (not force or facts["indexed"] == facts["total"]),
+    }
 
 
 async def check_note_health(*, deps: Deps = DEFAULT_DEPS) -> dict:
@@ -73,6 +81,15 @@ async def check_note_health(*, deps: Deps = DEFAULT_DEPS) -> dict:
         if len(broken) > 10:
             health["broken_link_note"] = f"Showing first 10 of {len(broken)} broken links"
 
+    if orphans:
+        health["orphan_note_details"] = [
+            {"id": str(note.id), "title": note.title} for note in orphans[:MAX_ORPHAN_DETAILS]
+        ]
+        if len(orphans) > MAX_ORPHAN_DETAILS:
+            health["orphan_note_note"] = (
+                f"Showing first {MAX_ORPHAN_DETAILS} of {len(orphans)} orphan notes"
+            )
+
     return health
 
 
@@ -119,4 +136,12 @@ async def get_embedding_status(*, deps: Deps = DEFAULT_DEPS) -> dict:
             }
             for info in generations
         ],
+    }
+
+
+async def get_status(*, deps: Deps = DEFAULT_DEPS) -> dict:
+    """Combine note health with the embedding configuration."""
+    return {
+        "health": await check_note_health(deps=deps),
+        "embedding": await get_embedding_status(deps=deps),
     }

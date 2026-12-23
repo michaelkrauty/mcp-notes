@@ -1,6 +1,6 @@
 """Category management operations for notes.
 
-Tools:
+Operations:
 - list_categories: List all categories with note counts and hierarchy
 - move_category: Move/rename a category
 """
@@ -88,7 +88,5 @@ async def move_category(
             git.commit_update(summary.id, summary.title, path=new_note_path)
 
     if matches:
-        if deps.on_notes_changed:
-            await deps.on_notes_changed()
         await indexer.index_all()
     return {"updated_count": len(matches)}

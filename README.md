@@ -47,14 +47,15 @@ Search is the default command. `notes meeting notes` and `notes search "meeting 
 
 | Command | Purpose |
 |---------|---------|
-| `notes [search] QUERY` | Search by meaning and keywords. Filter with `-t TAG` (repeatable), `-c CATEGORY`, `--after DATE`, `--before DATE`, and `-n LIMIT`. |
-| `notes ls`, `show`, `similar` | List, read, and find related notes by UUID. `show --history` includes git commit IDs. |
+| `notes [search] QUERY` | Search by meaning and keywords. Filter with `-t TAG` (repeatable), `-c CATEGORY`, `--after DATE`, `--before DATE`, and `-n LIMIT`. `--similar ID` finds related notes instead. |
+| `notes ls`, `show ID` | List notes or read one by UUID. `show` accepts `--links` and `--history`, which includes git commit IDs. |
 | `notes new TITLE`, `edit ID` | Supply Markdown via `--content TEXT`, `-F FILE`, or stdin. Use `--clear-tags` or `--clear-category` to clear metadata. |
-| `notes restore ID VERSION_ID`, `rm ID` | Restore a git version or delete a note. |
+| `notes restore ID VERSION_ID`, `rm ID` | Restore a git version or delete a note. `show ID --history` also finds the versions of a deleted note. |
 | `notes tags`, `cat` | List tags and categories. `tags rename`, `tags merge`, and `cat mv` preview affected notes unless you pass `--apply`. |
-| `notes gloss`, `facts`, `integrity` | Manage terms and facts, query connections, and check source integrity. |
-| `notes report NAME` | Read `index`, `recent`, `orphans`, `broken-links`, `parse-errors`, `tags`, or `categories`. |
-| `notes status`, `index [--force]` | Inspect health and embedding settings or index changed notes. `--force` rebuilds the index. |
+| `notes gloss [QUERY]` | List or search glossary entries. `--exact` looks up a term or alias. `gloss set` updates or creates an entry and `gloss rm` removes one. |
+| `notes facts [QUERY]` | List or search facts, filter with `--subject`, `--predicate`, and `--object`, or traverse them with `--entity`, `--neighbors`, and `--from A --to B`. Change them with `facts add`, `edit`, and `rm`. |
+| `notes facts verify [ID]` | Check fact sources. After reviewing a changed source, mark it as current with `--revalidate --source-id ID`. |
+| `notes status`, `index [--force]` | Inspect health and embedding settings, or index changed notes, facts, and glossary entries. `--force` rebuilds the index. |
 
 The CLI does not run the server's startup indexing task. Run `notes index` after editing files outside the CLI. For command examples and automation guidance, run `notes skill` or see [SKILL.md](skills/notes/SKILL.md). `notes skill --path` prints its installed location.
 
@@ -93,86 +94,27 @@ claude mcp add notes -- mcp-notes
 - **Glossary**: Shared term definitions with aliases and domains
 - **Fact Graph**: Subject-predicate-object triples with source tracking
 
-## Tools (39 total)
+## Tools
 
-### Notes (4)
+The server provides 13 tools and no resources.
+
 | Tool | Description |
 |------|-------------|
-| `create_note` | Create note with auto-generated UUID |
-| `read_note` | Read note by UUID |
-| `update_note` | Update title, content, tags, or category |
-| `delete_note` | Delete note (keeps git history) |
+| `search_notes` | Hybrid semantic and keyword search with filters, or similar notes with `similar_to` |
+| `list_notes` | List notes with tag and category filters |
+| `read_note` | Read a note by UUID, optionally with its links and git history |
+| `create_note` | Create a note with an auto-generated UUID |
+| `update_note` | Change the title, content, tags, or category, or restore a version with `restore_version` |
+| `delete_note` | Delete a note (keeps git history) |
+| `organize_notes` | List, rename, or merge tags, and list or move categories. `dry_run` previews changes |
+| `query_glossary` | Look up a term or alias, search by meaning, or list entries |
+| `manage_glossary` | Add, update, or delete an entry |
+| `query_facts` | Search, filter, or list facts, get an entity or its neighbors, or find paths between entities |
+| `manage_facts` | Add (one or a batch), update, or delete facts, and verify or revalidate their sources |
+| `get_status` | Note health (parse errors, broken links, orphans) and embedding configuration (read-only) |
+| `index_notes` | Index changed notes, facts, and glossary entries, or rebuild everything with `force` |
 
-### Search (3)
-| Tool | Description |
-|------|-------------|
-| `search_notes` | Hybrid semantic + keyword search with filters |
-| `list_notes` | List notes with tag/category filters |
-| `find_similar_notes` | Find semantically similar notes |
-
-### Versioning (2)
-| Tool | Description |
-|------|-------------|
-| `get_note_history` | Git commit history for a note |
-| `restore_note_version` | Restore note to previous commit |
-
-### Links (1)
-| Tool | Description |
-|------|-------------|
-| `get_note_links` | Outgoing, incoming (backlinks), and broken links |
-
-### Tags (3)
-| Tool | Description |
-|------|-------------|
-| `list_tags` | All tags with note counts |
-| `rename_tag` | Rename tag across all notes |
-| `merge_tags` | Merge multiple tags into one |
-
-### Categories (2)
-| Tool | Description |
-|------|-------------|
-| `list_categories` | Category hierarchy with counts |
-| `move_category` | Move/rename a category |
-
-### Glossary (6)
-| Tool | Description |
-|------|-------------|
-| `add_glossary_entry` | Add term with expansion, definition, domain |
-| `lookup_term` | Exact lookup by term or alias |
-| `search_glossary` | Semantic glossary search |
-| `list_glossary` | List entries with optional domain filter |
-| `update_glossary_entry` | Modify entry metadata |
-| `delete_glossary_entry` | Delete entry |
-
-### Facts (11)
-| Tool | Description |
-|------|-------------|
-| `add_fact` | Add SPO triple with source tracking |
-| `add_facts_batch` | Batch import facts |
-| `update_fact` | Update fact metadata |
-| `delete_fact` | Delete fact and sources |
-| `query_facts` | Query by subject/predicate/object |
-| `get_entity` | All facts involving an entity |
-| `list_facts` | List fact summaries |
-| `search_facts` | Semantic fact search |
-| `index_facts` | Index facts for search |
-| `find_connections` | BFS graph traversal between entities |
-| `get_neighbors` | Immediate entity connections |
-
-### Integrity (4)
-| Tool | Description |
-|------|-------------|
-| `get_facts_with_stale_sources` | Facts with deleted/modified sources |
-| `get_source_statistics` | Source integrity stats |
-| `check_fact_integrity` | Check specific fact's sources |
-| `revalidate_fact_sources` | Reset sources after verification |
-
-### Health (3)
-| Tool | Description |
-|------|-------------|
-| `reindex_notes` | Force full reindex |
-| `check_note_health` | Validate note structure, find errors |
-| `get_embedding_status` | Embedding configuration and index generations (read-only) |
+The [changelog](CHANGELOG.md) maps the tools and commands removed in 2.0.0 to their replacements.
 
 ## Data Model
 
@@ -296,17 +238,6 @@ title:meeting notes
 # Combined
 project tag:active category:work after:2024-01-01
 ```
-
-## MCP Resources
-
-Static data endpoints:
-- `notes://index` - Full note index
-- `notes://tags` - All tags with counts
-- `notes://categories` - Category hierarchy
-- `notes://recent` - Last 20 modified notes
-- `notes://orphans` - Notes with no backlinks
-- `notes://broken-links` - Broken reference summary
-- `notes://parse-errors` - Notes that failed to parse
 
 ## Dependencies
 
