@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.5.1] - 2026-12-22
+
+### Changed
+
+- Pin `vector-core` to `v1.14.0` (multimodal profile compatibility and transport error handling).
+
 ## [1.5.0] - 2026-12-22
 
 ### Added
