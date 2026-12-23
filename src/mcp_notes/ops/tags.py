@@ -1,6 +1,6 @@
 """Tag management operations for notes.
 
-Tools:
+Operations:
 - list_tags: List all tags with note counts
 - rename_tag: Rename a tag across all notes
 - merge_tags: Merge multiple tags into one
@@ -99,7 +99,5 @@ async def _rewrite_tags(
         git.commit_update(note.id, note.title, path=store.get_note_path(note.id))
 
     if matches:
-        if deps.on_notes_changed:
-            await deps.on_notes_changed()
         await indexer.index_all()
     return {"updated_count": len(matches)}

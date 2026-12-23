@@ -1,35 +1,47 @@
 """Tests for MCP Notes server module."""
 
+# ruff: noqa: PLC0415
+
 import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
 import pytest
+from vector_core.storage.embedding_migration import active_embedding_collection
 
 from mcp_notes.server import (
     cleanup_async_resources,
     create_note,
     delete_note,
-    get_facts_with_stale_sources,
+    get_fact_store,
     get_git,
+    get_glossary_store,
     get_indexer,
     get_links,
-    get_note_history,
     get_search,
     get_store,
-    list_categories,
+    index_notes,
     list_notes,
-    list_tags,
-    move_category,
     read_note,
-    rename_tag,
-    restore_note_version,
     search_notes,
     update_note,
 )
 from mcp_notes.services.note_service import NoteService
 from mcp_notes.settings import settings
+from tests.tool_calls import (
+    check_note_health,
+    find_similar_notes,
+    get_facts_with_stale_sources,
+    get_note_history,
+    get_note_links,
+    list_categories,
+    list_tags,
+    merge_tags,
+    move_category,
+    rename_tag,
+    restore_note_version,
+)
 
 from .conftest import requires_full_stack
 
@@ -504,7 +516,7 @@ class TestGetFactsWithStaleSources:
         def boom():
             raise AssertionError("get_integrity_manager must not be called for invalid status")
 
-        monkeypatch.setattr("mcp_notes.tools.integrity.get_integrity_manager", boom)
+        monkeypatch.setattr("mcp_notes.tools.facts.get_integrity_manager", boom)
         result = await get_facts_with_stale_sources(status="nope")
         assert result[0]["error_code"] == "invalid_input"
 
@@ -572,8 +584,6 @@ class TestFindSimilarNotes:
     @pytest.mark.asyncio
     async def test_find_similar_invalid_uuid(self, tmp_notes_dir):
         """Find similar with invalid UUID."""
-        from mcp_notes.server import find_similar_notes
-
         result = await find_similar_notes("not-a-uuid")
         assert len(result) == 1
         assert "error_code" in result[0]
@@ -582,8 +592,6 @@ class TestFindSimilarNotes:
     @pytest.mark.asyncio
     async def test_find_similar_returns_list(self, tmp_notes_dir):
         """Find similar returns list."""
-        from mcp_notes.server import find_similar_notes
-
         # Create a note
         created = await create_note(
             title="Test Note",
@@ -601,8 +609,6 @@ class TestGetNoteHistory:
     @pytest.mark.asyncio
     async def test_get_history_invalid_uuid(self, tmp_notes_dir):
         """Get history with invalid UUID."""
-        from mcp_notes.server import get_note_history
-
         result = await get_note_history("not-a-uuid")
         assert len(result) == 1
         assert "error_code" in result[0]
@@ -610,8 +616,6 @@ class TestGetNoteHistory:
     @pytest.mark.asyncio
     async def test_get_history_returns_list(self, tmp_notes_dir):
         """Get history returns list."""
-        from mcp_notes.server import get_note_history
-
         # Create a note
         created = await create_note(
             title="History Test",
@@ -628,8 +632,6 @@ class TestRestoreNoteVersion:
     @pytest.mark.asyncio
     async def test_restore_invalid_uuid(self, tmp_notes_dir):
         """Restore with invalid UUID."""
-        from mcp_notes.server import restore_note_version
-
         result = await restore_note_version("not-a-uuid", "abc123")
         assert "error_code" in result
         assert "Invalid UUID" in result["message"]
@@ -668,6 +670,21 @@ class TestDeletedNoteRecovery:
         assert note["title"] == "Recoverable Note"
 
     @pytest.mark.asyncio
+    async def test_read_deleted_note_with_history(self, tmp_notes_dir):
+        """Without history a deleted note is an error; with it the note is null."""
+        note_id = (await create_note(title="Gone", content="Body"))["id"]
+        await delete_note(note_id)
+
+        assert (await read_note(note_id, include_links=True))["error_code"] == "note_not_found"
+        result = await read_note(note_id, include_links=True, include_history=True)
+        assert result["note"] is None
+        assert len(result["history"]) == 2
+        assert result["links"] == {"outgoing": [], "incoming": [], "broken": []}
+
+        unknown = await read_note(str(uuid4()), include_history=True)
+        assert unknown["error_code"] == "note_not_found"
+
+    @pytest.mark.asyncio
     async def test_restore_delete_commit_returns_invalid_input(self, tmp_notes_dir):
         """Restoring the deletion commit itself returns a clear INVALID_INPUT,
         not a generic INTERNAL_ERROR. The delete commit is advertised by
@@ -698,16 +715,12 @@ class TestGetNoteLinks:
     @pytest.mark.asyncio
     async def test_get_links_invalid_uuid(self, tmp_notes_dir):
         """Get links with invalid UUID."""
-        from mcp_notes.server import get_note_links
-
         result = await get_note_links("not-a-uuid")
         assert "error_code" in result
 
     @pytest.mark.asyncio
     async def test_get_links_returns_dict(self, tmp_notes_dir):
         """Get links returns proper structure."""
-        from mcp_notes.server import get_note_links
-
         # Create a note
         created = await create_note(
             title="Link Test",
@@ -720,18 +733,37 @@ class TestGetNoteLinks:
 
 
 @pytest.mark.usefixtures("offline_collection")
-class TestReindexNotes:
-    """Tests for reindex_notes tool."""
+class TestIndexNotes:
+    """Tests for index_notes tool."""
 
     @pytest.mark.asyncio
-    async def test_reindex_returns_status(self, tmp_notes_dir):
-        """Reindex returns index status."""
-        from mcp_notes.server import reindex_notes
+    @pytest.mark.parametrize("force", [False, True])
+    async def test_index_empty_stores(self, tmp_notes_dir, force):
+        result = await index_notes(force=force)
+        assert result["index_healthy"] is True
+        assert result["notes"]["total_notes"] == 0
+        assert result["facts"]["total"] == 0
+        assert result["glossary"] == {"indexed": 0}
 
-        result = await reindex_notes()
-        assert isinstance(result, dict)
-        # Should have status fields
-        assert "total_notes" in result or "indexed_notes" in result
+    @pytest.mark.asyncio
+    async def test_index_covers_notes_facts_and_glossary(self, tmp_notes_dir, offline_collection):
+        """Entries that bypassed the tools are indexed in one call."""
+        get_store().create(title="Note", content="Body")
+        get_fact_store().create("A", "knows", "B")
+        get_glossary_store().create(term="API", expansion="Interface", definition="Definition")
+
+        result = await index_notes()
+        assert result["index_healthy"] is True
+        assert result["notes"]["indexed_notes"] == 1
+        assert result["facts"]["indexed"] == result["facts"]["total"] == 1
+        assert result["glossary"] == {"indexed": 1}
+
+        indexer = await get_indexer()
+        collection = await active_embedding_collection(
+            indexer.storage, indexer.logical_collection_name
+        )
+        points, _ = await offline_collection.scroll(collection, limit=100)
+        assert {"note", "fact", "glossary"} <= {p.payload["type"] for p in points}
 
 
 @pytest.mark.usefixtures("offline_collection")
@@ -741,16 +773,12 @@ class TestRenameTag:
     @pytest.mark.asyncio
     async def test_rename_tag_no_matches(self, tmp_notes_dir):
         """Rename tag with no matching notes."""
-        from mcp_notes.server import rename_tag
-
         result = await rename_tag("nonexistent", "newname")
         assert result["updated_count"] == 0
 
     @pytest.mark.asyncio
     async def test_rename_tag_updates_notes(self, tmp_notes_dir):
         """Rename tag updates matching notes."""
-        from mcp_notes.server import rename_tag
-
         # Create notes with tag
         await create_note(
             title="Tagged 1",
@@ -775,7 +803,7 @@ class TestRenameTag:
         async def fake_get_indexer():
             return fake_indexer
 
-        monkeypatch.setattr("mcp_notes.tools.tags.get_indexer", fake_get_indexer)
+        monkeypatch.setattr("mcp_notes.tools.organize.get_indexer", fake_get_indexer)
 
         created = await create_note(
             title="Doubly Tagged",
@@ -797,16 +825,12 @@ class TestMergeTags:
     @pytest.mark.asyncio
     async def test_merge_tags_no_matches(self, tmp_notes_dir):
         """Merge tags with no matching notes."""
-        from mcp_notes.server import merge_tags
-
         result = await merge_tags(["nonexistent1", "nonexistent2"], "target")
         assert result["updated_count"] == 0
 
     @pytest.mark.asyncio
     async def test_merge_tags_updates_notes(self, tmp_notes_dir):
         """Merge tags updates matching notes."""
-        from mcp_notes.server import merge_tags
-
         # Create notes with different tags
         await create_note(
             title="Tagged 1",
@@ -830,16 +854,12 @@ class TestMoveCategory:
     @pytest.mark.asyncio
     async def test_move_category_no_matches(self, tmp_notes_dir):
         """Move category with no matching notes."""
-        from mcp_notes.server import move_category
-
         result = await move_category("nonexistent", "newpath")
         assert result["updated_count"] == 0
 
     @pytest.mark.asyncio
     async def test_move_category_updates_notes(self, tmp_notes_dir):
         """Move category updates matching notes."""
-        from mcp_notes.server import move_category
-
         # Create notes with category
         await create_note(
             title="Note 1",
@@ -860,13 +880,11 @@ class TestMoveCategory:
         """old_path/new_path are normalized to the stored slug form, so a
         human-form old_path ("Work & Projects") matches notes stored under
         "work-projects" instead of silently moving nothing."""
-        from mcp_notes.server import move_category
-
         # Avoid the embedding-backed reindex (index_all) so the test is
         # environment independent; it asserts the match/rename logic only.
         fake_indexer = AsyncMock()
         monkeypatch.setattr(
-            "mcp_notes.tools.categories.get_indexer",
+            "mcp_notes.tools.organize.get_indexer",
             AsyncMock(return_value=fake_indexer),
         )
 
@@ -892,7 +910,7 @@ class TestMoveCategory:
         the working tree dirty with an unstaged deletion of the old path)."""
         # Skip the embedding-backed reindex so the test is env independent.
         monkeypatch.setattr(
-            "mcp_notes.tools.categories.get_indexer",
+            "mcp_notes.tools.organize.get_indexer",
             AsyncMock(return_value=AsyncMock()),
         )
 
@@ -992,7 +1010,7 @@ class TestNoteMoveGitCommit:
     ):
         # Skip the embedding-backed reindex so the test is env independent.
         monkeypatch.setattr(
-            "mcp_notes.tools.categories.get_indexer",
+            "mcp_notes.tools.organize.get_indexer",
             AsyncMock(return_value=AsyncMock()),
         )
         created = await create_note(title="N", content=self.BODY, category="old")
@@ -1169,115 +1187,6 @@ class TestCleanupAsyncResources:
         assert not singletons_module._indexer.is_initialized
 
 
-@pytest.mark.usefixtures("offline_collection")
-class TestMCPResources:
-    """Tests for MCP resource endpoints."""
-
-    @pytest.mark.asyncio
-    async def test_get_notes_index(self, tmp_notes_dir):
-        """Get notes index resource."""
-        import json
-
-        from mcp_notes.server import get_notes_index
-
-        # Create some notes
-        await create_note(title="Note 1", content="Content 1")
-        await create_note(title="Note 2", content="Content 2")
-
-        result = await get_notes_index()
-        data = json.loads(result)
-
-        assert "notes" in data
-        assert "total" in data
-        assert data["total"] == 2
-
-    @pytest.mark.asyncio
-    async def test_get_tags_resource(self, tmp_notes_dir):
-        """Get tags resource."""
-        import json
-
-        from mcp_notes.server import get_tags_resource
-
-        # Create notes with tags
-        await create_note(title="Note 1", content="Content", tags=["python"])
-        await create_note(title="Note 2", content="Content", tags=["python", "testing"])
-
-        result = await get_tags_resource()
-        data = json.loads(result)
-
-        assert isinstance(data, list)
-        tag_names = [t["name"] for t in data]
-        assert "python" in tag_names
-
-    @pytest.mark.asyncio
-    async def test_get_categories_resource(self, tmp_notes_dir):
-        """Get categories resource."""
-        import json
-
-        from mcp_notes.server import get_categories_resource
-
-        # Create notes with categories
-        await create_note(title="Note 1", content="Content", category="work")
-        await create_note(title="Note 2", content="Content", category="personal")
-
-        result = await get_categories_resource()
-        data = json.loads(result)
-
-        assert "categories" in data
-        assert "total_notes" in data
-
-    @pytest.mark.asyncio
-    async def test_get_recent_notes(self, tmp_notes_dir):
-        """Get recent notes resource."""
-        import json
-
-        from mcp_notes.server import get_recent_notes
-
-        # Create some notes
-        await create_note(title="Old Note", content="Content")
-        await create_note(title="Recent Note", content="Content")
-
-        result = await get_recent_notes()
-        data = json.loads(result)
-
-        assert isinstance(data, list)
-        # Most recent should be first
-        assert data[0]["title"] == "Recent Note"
-
-    @pytest.mark.asyncio
-    async def test_get_orphan_notes(self, tmp_notes_dir):
-        """Get orphan notes resource."""
-        import json
-
-        from mcp_notes.server import get_orphan_notes
-
-        # Create an orphan note (no incoming links)
-        await create_note(title="Orphan", content="Content")
-
-        result = await get_orphan_notes()
-        data = json.loads(result)
-
-        assert isinstance(data, list)
-
-    @pytest.mark.asyncio
-    async def test_get_broken_links_resource(self, tmp_notes_dir):
-        """Get broken links resource."""
-        import json
-
-        from mcp_notes.server import get_broken_links_resource
-
-        # Create note with broken link
-        await create_note(
-            title="With Broken Link",
-            content="See [[00000000-0000-0000-0000-000000000000]]",
-        )
-
-        result = await get_broken_links_resource()
-        data = json.loads(result)
-
-        assert isinstance(data, list)
-
-
 class TestValidationFunctions:
     """Tests for validation helper functions."""
 
@@ -1304,7 +1213,7 @@ class TestValidationFunctions:
 
     def test_validate_tag_empty_string(self):
         """_validate_tag rejects empty tag (line 62)."""
-        from mcp_notes.server import _validate_tag
+        from mcp_notes.constants import validate_tag as _validate_tag
 
         normalized, error = _validate_tag("   ")
         assert error == "Tag cannot be empty"
@@ -1312,7 +1221,7 @@ class TestValidationFunctions:
 
     def test_validate_tag_too_long(self):
         """_validate_tag rejects long tag (line 65)."""
-        from mcp_notes.server import _validate_tag
+        from mcp_notes.constants import validate_tag as _validate_tag
         from mcp_notes.settings import settings
 
         long_tag = "a" * (settings.max_tag_length + 1)
@@ -1321,7 +1230,7 @@ class TestValidationFunctions:
 
     def test_validate_tag_invalid_pattern(self):
         """_validate_tag rejects invalid pattern (line 68)."""
-        from mcp_notes.server import _validate_tag
+        from mcp_notes.constants import validate_tag as _validate_tag
 
         # Tag starting with hyphen is invalid
         normalized, error = _validate_tag("-invalid")
@@ -1329,7 +1238,7 @@ class TestValidationFunctions:
 
     def test_validate_tag_normalizes(self):
         """_validate_tag normalizes valid tags."""
-        from mcp_notes.server import _validate_tag
+        from mcp_notes.constants import validate_tag as _validate_tag
 
         normalized, error = _validate_tag("  My Tag  ")
         assert error is None
@@ -1341,22 +1250,28 @@ class TestHealthAndDiagnostics:
     """Tests for health and diagnostic functions."""
 
     @pytest.mark.asyncio
-    async def test_get_parse_errors_resource(self, tmp_notes_dir):
-        """get_parse_errors_resource returns parse errors (lines 872-879)."""
-        import json
+    async def test_status_details_parse_errors_and_orphans(self, tmp_notes_dir):
+        """get_status names unparseable files and up to 20 orphan notes."""
+        target = await create_note(title="Target", content="Linked")
+        linker = await create_note(title="Linker", content=f"See [[{target['id']}]]")
+        path = get_store().get_note_path(UUID(target["id"])).with_name("broken.md")
+        path.write_text("---\nid: [unclosed\n---\nbody")
 
-        from mcp_notes.server import get_parse_errors_resource
+        health = await check_note_health()
+        assert health["orphan_note_details"] == [{"id": linker["id"], "title": "Linker"}]
+        assert "orphan_note_note" not in health
+        assert [e["path"] for e in health["parse_error_details"]] == [str(path)]
 
-        result = await get_parse_errors_resource()
-        data = json.loads(result)
-
-        assert isinstance(data, list)
+        for i in range(20):
+            await create_note(title=f"Orphan {i}", content="Content")
+        health = await check_note_health()
+        assert health["orphan_notes"] == 21
+        assert len(health["orphan_note_details"]) == 20
+        assert "20 of 21" in health["orphan_note_note"]
 
     @pytest.mark.asyncio
     async def test_check_note_health_healthy(self, tmp_notes_dir):
         """check_note_health reports healthy when no issues (lines 897-941)."""
-        from mcp_notes.server import check_note_health
-
         # Create a valid note
         await create_note(title="Valid Note", content="Some content")
 
@@ -1372,8 +1287,6 @@ class TestHealthAndDiagnostics:
     @pytest.mark.asyncio
     async def test_check_note_health_with_broken_links(self, tmp_notes_dir):
         """check_note_health detects broken links (lines 929-939)."""
-        from mcp_notes.server import check_note_health
-
         # Create a note with a broken link
         await create_note(
             title="With Broken Link",

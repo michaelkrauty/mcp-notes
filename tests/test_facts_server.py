@@ -1,6 +1,7 @@
 """Integration tests for facts MCP tools."""
 
-from pathlib import Path
+# ruff: noqa: PLC0415
+
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
@@ -9,17 +10,15 @@ import pytest
 import mcp_notes.tools.facts as facts_mod
 from mcp_notes.facts import FactStore
 
-
 # Import server functions directly for testing
-from mcp_notes.server import (
+from mcp_notes.server import query_facts
+from tests.tool_calls import (
     add_fact,
     add_facts_batch,
     delete_fact,
     find_connections,
     get_entity,
-    get_fact_store,
     list_facts,
-    query_facts,
     update_fact,
 )
 

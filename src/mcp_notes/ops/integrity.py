@@ -1,16 +1,17 @@
 """Source integrity operations for facts.
 
-Tools:
+Operations:
 - get_facts_with_stale_sources: Get facts with stale sources
 - get_source_statistics: Get statistics about fact source integrity
 - check_fact_integrity: Check integrity of a specific fact's sources
 - revalidate_fact_sources: Reset sources back to active after verification
+- verify_facts: Check one fact, or report statistics and stale facts
 """
 
 from uuid import UUID
 
 from vector_core import validate_limit
-from vector_core.errors import ErrorCode, error_response
+from vector_core.errors import ErrorCode, error_response, is_error_response
 
 from mcp_notes.facts import SourceType
 from mcp_notes.ops._deps import DEFAULT_DEPS, Deps
@@ -137,3 +138,19 @@ async def revalidate_fact_sources(
         "source_type": source_type,
         "source_id": source_id,
     }
+
+
+async def verify_facts(
+    fact_id: str | None = None,
+    status: str = "all",
+    limit: int = 50,
+    *,
+    deps: Deps = DEFAULT_DEPS,
+) -> dict:
+    """Check one fact's sources, or report statistics and facts with stale sources."""
+    if fact_id is not None:
+        return await check_fact_integrity(fact_id=fact_id, deps=deps)
+    stale = await get_facts_with_stale_sources(status=status, limit=limit, deps=deps)
+    if stale and is_error_response(stale[0]):
+        return stale[0]
+    return {"statistics": await get_source_statistics(deps=deps), "stale": stale}

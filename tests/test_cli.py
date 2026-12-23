@@ -6,9 +6,11 @@ import io
 import json
 import subprocess
 import sys
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, create_autospec
+from uuid import UUID
 
 import pytest
 from vector_core.errors import ErrorCode, error_response
@@ -83,11 +85,21 @@ assert 'mcp' not in sys.modules
         ("--dir search search a -t cat b", "--dir search search -t cat -- a b"),
         ("-t tags foo --json bar", "search -t tags --json -- foo bar"),
         ("search a -- -t b", "search -- a -t b"),
+        ("--similar ID -n 2", "search --similar ID -n 2"),
+        ("gloss public -n 2 interface", "gloss -n 2 -- public interface"),
+        ("gloss -- set", "gloss -- set"),
+        ("gloss --domain set x", "gloss --domain set -- x"),
+        ("facts --subject add", "facts --subject add"),
         ("--dir notes tags ls", "--dir notes tags ls"),
     ],
 )
 def test_route(args, expected):
     assert cli.route_argv(args.split()) == expected.split()
+
+
+def test_route_subcommand_after_global_options():
+    args = "-q facts --dir add -v rm ID".split()
+    assert cli.route_argv(args) == ["-q", "facts rm", "--dir", "add", "-v", "ID"]
 
 
 @pytest.mark.parametrize(
@@ -115,11 +127,10 @@ def test_implicit_search_options(monkeypatch, capsys, args, kwargs):
     [
         "--js ls",
         "ls --lim 4",
-        "facts query --sub test",
+        "facts --sub test",
         "tags rename a b --app",
         "tags merge one",
         "cat mv old",
-        "report",
         "search",
         "hello -n",
         "x -n 0",
@@ -127,9 +138,27 @@ def test_implicit_search_options(monkeypatch, capsys, args, kwargs):
         "show ID -n 2",
         "new a -F - --content b",
         "edit a -t t --clear-tags",
-        "gloss update a --alias b --clear-aliases",
-        "gloss update term",
-        "facts update id",
+        "gloss --exact",
+        "gloss set a --alias b --clear-aliases",
+        "gloss set term",
+        "gloss set term expansion",
+        "gloss set term e d --definition d",
+        "facts edit id",
+        "facts add s p",
+        "facts add -F - --context c",
+        "facts add s p o -F -",
+        "facts --entity e -n 2",
+        "facts q --entity-type t",
+        "facts --entity e --entity-type t --subject-type t",
+        "facts --max-depth 2",
+        "facts q --subject s",
+        "facts --to e",
+        "facts verify id --stale",
+        "facts verify id --revalidate",
+        "facts verify --source-type note",
+        "facts verify --stale active",
+        "--similar id query",
+        "search -t work",
     ],
 )
 def test_invalid_usage(args, capsys):
@@ -146,9 +175,9 @@ def test_invalid_cli_input_never_starts_backend(monkeypatch, capsys, tmp_path):
     path.write_bytes(b"\xff")
     assert run(capsys, "edit", "id", "-F", str(path))[0] == 2
     monkeypatch.setattr(sys, "stdin", io.StringIO("[invalid"))
-    assert run(capsys, "facts", "add-batch", "-")[0] == 2
-    for group in ("gloss", "facts"):
-        assert run(capsys, group, "update", "id")[0] == 2
+    assert run(capsys, "facts", "add", "-F", "-")[0] == 2
+    for command in (("gloss", "set"), ("facts", "edit")):
+        assert run(capsys, *command, "id")[0] == 2
     execute.assert_not_called()
 
 
@@ -156,11 +185,11 @@ def test_global_options_accumulate(monkeypatch, capsys):
     log = Mock()
     monkeypatch.setattr(cli, "_configure_logging", log)
     op = AsyncMock(return_value=[])
-    monkeypatch.setattr(facts, "query_facts", op)
-    code, out, _ = run(capsys, "-v", "--json", "facts", "-q", "-v", "query", "-vv", "--no-color")
+    monkeypatch.setattr(facts, "add_fact", op)
+    code, out, _ = run(capsys, "-v", "--json", "facts", "-q", "-v", "add", *"s p o -vv".split())
     assert code == 0 and json.loads(out) == []
     log.assert_called_once_with(4, True)
-    op.assert_awaited_once_with()
+    op.assert_awaited_once_with(subject="s", predicate="p", object="o")
 
 
 def test_intermixed_search_strict_json(monkeypatch, capsys):
@@ -224,8 +253,8 @@ def test_metadata_edit_leaves_stdin_and_content_alone(monkeypatch, capsys, metad
             "pipe",
             {"note_id": "ID", "content": "pipe", "tags": ["reviewed"]},
         ),
-        ("facts add-batch", facts, "add_facts_batch", "[{}]", {"facts": [{}]}),
-        ("facts add-batch -", facts, "add_facts_batch", "[]", {"facts": []}),
+        ("facts add -F -", facts, "add_facts_batch", "[{}]", {"facts": [{}]}),
+        ("facts add -F -", facts, "add_facts_batch", "[]", {"facts": []}),
     ],
 )
 def test_stdin_before_event_loop(monkeypatch, capsys, args, module, name, text, kwargs):
@@ -255,15 +284,15 @@ def test_file_input_and_explicit_clears(monkeypatch, capsys, tmp_path):
     monkeypatch.setattr(notes, "update_note", update)
     assert run(capsys, "edit", "ID", "--clear-category", "--clear-tags", "-F", str(path))[0] == 0
     update.assert_awaited_once_with(note_id="ID", category="", tags=[], content="new body")
-    monkeypatch.setattr(glossary, "update_glossary_entry", update)
-    assert run(capsys, "gloss", "update", "term", "--clear-domain", "--clear-aliases")[0] == 0
+    monkeypatch.setattr(glossary, "set_glossary_entry", update)
+    assert run(capsys, "gloss", "set", "term", "--clear-domain", "--clear-aliases")[0] == 0
     update.assert_awaited_with(term_or_id="term", domain=None, aliases=None)
     path.write_text('[{"subject": "s"}]')
     monkeypatch.setattr(facts, "add_facts_batch", update)
-    assert run(capsys, "facts", "add-batch", str(path))[0] == 0
+    assert run(capsys, "facts", "add", "-F", str(path))[0] == 0
     update.assert_awaited_with(facts=[{"subject": "s"}])
     path.write_text("[123]")
-    assert run(capsys, "facts", "add-batch", str(path))[0] == 2
+    assert run(capsys, "facts", "add", "-F", str(path))[0] == 2
 
 
 @pytest.mark.parametrize(
@@ -326,9 +355,12 @@ def test_failure_and_cleanup(monkeypatch, capsys, response, status):
 
 
 def test_show_failure_does_not_print_partial_result(monkeypatch, capsys):
-    monkeypatch.setattr(notes, "read_note", AsyncMock(return_value={"id": "id"}))
-    monkeypatch.setattr("mcp_notes.ops.links.get_note_links", AsyncMock(side_effect=RuntimeError))
-    assert run(capsys, "show", "id", "--links", "--json")[0] == 1
+    service = Mock(read=AsyncMock(return_value=Mock(to_dict=lambda: {"id": "id"})))
+    deps = Deps(get_note_service=AsyncMock(return_value=service))
+    read = partial(notes.read_note, deps=deps)
+    monkeypatch.setattr(notes, "read_note", read)
+    monkeypatch.setattr(notes, "get_note_links", AsyncMock(side_effect=RuntimeError))
+    assert run(capsys, "show", str(UUID(int=1)), "--links", "--json")[0] == 1
 
 
 @pytest.mark.parametrize("force", [False, True])
@@ -343,55 +375,103 @@ def test_index_is_explicit(monkeypatch, capsys, force):
 
 
 @pytest.mark.parametrize(
-    ("command", "target"),
+    ("command", "target", "kwargs"),
     [
-        ("tags", "tags.list_tags"),
-        ("cat", "categories.list_categories"),
-        ("facts", "facts.list_facts"),
-        ("gloss", "glossary.list_glossary"),
-        ("similar id", "search.find_similar_notes"),
-        ("rm id", "notes.delete_note"),
-        ("restore id rev", "versioning.restore_note_version"),
-        ("gloss add t e d --alias a", "glossary.add_glossary_entry"),
-        ("gloss lookup t", "glossary.lookup_term"),
-        ("gloss rm t", "glossary.delete_glossary_entry"),
-        ("gloss search t --domain d", "glossary.search_glossary"),
-        ("facts add s p o --context text", "facts.add_fact"),
-        ("facts update id --confidence 0.5", "facts.update_fact"),
-        ("facts rm id", "facts.delete_fact"),
-        ("facts entity e", "facts.get_entity"),
-        ("facts search q", "facts.search_facts"),
-        ("facts index --force", "facts.index_facts"),
-        ("facts connections s --target-entity o", "facts.find_connections"),
-        ("facts neighbors e", "facts.get_neighbors"),
-        ("integrity stale", "integrity.get_facts_with_stale_sources"),
-        ("integrity stats", "integrity.get_source_statistics"),
-        ("integrity check id", "integrity.check_fact_integrity"),
-        ("integrity revalidate --source-type note", "integrity.revalidate_fact_sources"),
-        *[(f"report {name}", f"reports.{fn}") for name, fn in cli._GROUPS["report"].items()],
+        ("tags", "tags.list_tags", {}),
+        ("tags ls", "tags.list_tags", {}),
+        ("cat", "categories.list_categories", {}),
+        ("cat ls", "categories.list_categories", {}),
+        ("rm id", "notes.delete_note", {"note_id": "id"}),
+        (
+            "restore id rev",
+            "versioning.restore_note_version",
+            {"note_id": "id", "version_id": "rev"},
+        ),
+        ("--similar id -n 3", "search.search_notes", {"similar_to": "id", "limit": 3}),
+        ("status", "health.get_status", {}),
+        (
+            "show id --links --history -n 3",
+            "notes.read_note",
+            {
+                "note_id": "id",
+                "include_links": True,
+                "include_history": True,
+                "history_limit": 3,
+            },
+        ),
+        ("gloss", "glossary.query_glossary", {}),
+        ("gloss --domain d", "glossary.query_glossary", {"domain": "d"}),
+        ("gloss public api", "glossary.query_glossary", {"query": "public api"}),
+        ("gloss --exact public api", "glossary.query_glossary", {"term": "public api"}),
+        ("gloss -- set", "glossary.query_glossary", {"query": "set"}),
+        ("gloss rm t", "glossary.delete_glossary_entry", {"term_or_id": "t"}),
+        (
+            "gloss set t e d --alias a",
+            "glossary.set_glossary_entry",
+            {"term_or_id": "t", "expansion": "e", "definition": "d", "aliases": ["a"]},
+        ),
+        (
+            "gloss set t --term u --definition d",
+            "glossary.set_glossary_entry",
+            {"term_or_id": "t", "term": "u", "definition": "d"},
+        ),
+        ("facts", "facts.find_facts", {}),
+        ("facts some query -n 2", "facts.find_facts", {"query": "some query", "limit": 2}),
+        ("facts -- add", "facts.find_facts", {"query": "add"}),
+        (
+            "facts --subject s --min-confidence 0.5",
+            "facts.find_facts",
+            {"subject": "s", "min_confidence": 0.5},
+        ),
+        (
+            "facts --entity e --entity-type t",
+            "facts.find_facts",
+            {"entity": "e", "subject_type": "t"},
+        ),
+        ("facts --neighbors e", "facts.find_facts", {"neighbors_of": "e"}),
+        (
+            "facts --from a --to b --max-depth 2",
+            "facts.find_facts",
+            {"connect_from": "a", "connect_to": "b", "max_depth": 2},
+        ),
+        (
+            "facts add s p o --context text",
+            "facts.add_fact",
+            {"subject": "s", "predicate": "p", "object": "o", "context": "text"},
+        ),
+        (
+            "facts edit id --confidence 0.5",
+            "facts.update_fact",
+            {"fact_id": "id", "confidence": 0.5},
+        ),
+        ("facts rm id", "facts.delete_fact", {"fact_id": "id"}),
+        ("facts verify", "integrity.verify_facts", {}),
+        ("facts verify id", "integrity.verify_facts", {"fact_id": "id"}),
+        (
+            "facts verify --stale modified -n 2",
+            "integrity.verify_facts",
+            {"status": "modified", "limit": 2},
+        ),
+        (
+            "facts verify --revalidate --source-type note",
+            "integrity.revalidate_fact_sources",
+            {"source_type": "note"},
+        ),
     ],
 )
-def test_dispatch_signature(monkeypatch, capsys, command, target):
+def test_dispatch(monkeypatch, capsys, command, target, kwargs):
     module, name = target.split(".")
     ops = importlib.import_module(f"mcp_notes.ops.{module}")
     mock = create_autospec(getattr(ops, name), return_value={})
     monkeypatch.setattr(ops, name, mock)
-    assert run(capsys, *command.split(), "--json")[:2] == (0, "{}\n")
-    mock.assert_awaited_once()
+    assert run(capsys, "--json", *command.split())[:2] == (0, "{}\n")
+    mock.assert_awaited_once_with(**kwargs)
 
 
-def test_composite_commands(monkeypatch, capsys):
-    monkeypatch.setattr(notes, "read_note", AsyncMock(return_value={"id": "id"}))
-    monkeypatch.setattr("mcp_notes.ops.links.get_note_links", AsyncMock(return_value={}))
-    history = AsyncMock(return_value=[])
-    monkeypatch.setattr("mcp_notes.ops.versioning.get_note_history", history)
-    code, out, _ = run(capsys, "show", "id", "--links", "--history", "-n", "3", "--json")
-    assert code == 0 and json.loads(out) == {"note": {"id": "id"}, "links": {}, "history": []}
-    history.assert_awaited_once_with(note_id="id", limit=3)
-    monkeypatch.setattr(health, "check_note_health", AsyncMock(return_value={"total_notes": 1}))
-    monkeypatch.setattr(health, "get_embedding_status", AsyncMock(return_value={}))
-    code, out, _ = run(capsys, "status", "--json")
-    assert code == 0 and json.loads(out) == {"health": {"total_notes": 1}, "embedding": {}}
+@pytest.mark.parametrize("command", ["similar", "integrity", "report"])
+def test_removed_commands_are_search_words(command):
+    assert cli.route_argv([command, "x"]) == ["search", "--", command, "x"]
+    assert command not in cli.COMMANDS
 
 
 def test_missing_mcp_is_usage_error():

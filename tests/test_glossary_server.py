@@ -1,15 +1,15 @@
 """Tests for glossary MCP tools."""
 
+# ruff: noqa: PLC0415
+
 from unittest.mock import AsyncMock
-from uuid import UUID
 
 import pytest
 
-from mcp_notes.server import (
+from mcp_notes.server import get_glossary_indexer, get_glossary_store
+from tests.tool_calls import (
     add_glossary_entry,
     delete_glossary_entry,
-    get_glossary_indexer,
-    get_glossary_store,
     list_glossary,
     lookup_term,
     search_glossary,

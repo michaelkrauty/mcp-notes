@@ -1,6 +1,6 @@
 """Fact graph operations.
 
-Tools:
+Operations:
 - add_fact: Add a new fact (subject-predicate-object triple)
 - add_facts_batch: Batch import multiple facts
 - update_fact: Update an existing fact's metadata
@@ -9,13 +9,15 @@ Tools:
 - get_entity: Get all facts involving an entity
 - list_facts: List facts as summaries
 - search_facts: Semantic search across indexed facts
-- index_facts: Index all facts for semantic search
 - find_connections: Find connections between entities
 - get_neighbors: Get immediate neighbors of an entity
+- find_facts: Select one of the read operations above from its arguments
 """
 
 import logging
+from collections.abc import Iterable
 from datetime import date
+from typing import Any
 from uuid import UUID
 
 from vector_core import UNSET, UnsetType, is_set, validate_limit
@@ -633,19 +635,6 @@ async def search_facts(
     return output
 
 
-@collection_mutation
-async def index_facts(
-    force: bool = False,
-    *,
-    deps: Deps = DEFAULT_DEPS,
-) -> dict:
-    """Index all facts for semantic search."""
-    await prepare_collection_mutation(deps.mutation_indexer)
-    indexer = await deps.get_fact_indexer()
-    result = await indexer.index_all(force=force)
-    return result
-
-
 async def find_connections(
     source_entity: str,
     target_entity: str | None = None,
@@ -739,3 +728,87 @@ async def get_neighbors(
 
     store = deps.get_fact_store()
     return store.get_neighbors(entity=entity, entity_type=entity_type)
+
+
+async def find_facts(  # noqa: PLR0911
+    query: str | None = None,
+    subject: str | None = None,
+    predicate: str | None = None,
+    object: str | None = None,
+    entity: str | None = None,
+    neighbors_of: str | None = None,
+    connect_from: str | None = None,
+    connect_to: str | None = None,
+    max_depth: int = 3,
+    subject_type: str | None = None,
+    object_type: str | None = None,
+    min_confidence: float | None = None,
+    valid_at: str | None = None,
+    limit: int = 20,
+    *,
+    deps: Deps = DEFAULT_DEPS,
+) -> list[dict] | dict:
+    """Search, filter, list or traverse facts, depending on the arguments supplied."""
+    modes = {
+        "query": query,
+        "entity": entity,
+        "neighbors_of": neighbors_of,
+        "connect_from": connect_from,
+    }
+    filters: dict[str, Any] = {
+        "subject": subject,
+        "predicate": predicate,
+        "object": object,
+        "subject_type": subject_type,
+        "object_type": object_type,
+        "min_confidence": min_confidence,
+        "valid_at": valid_at,
+    }
+    selected = [name for name, value in modes.items() if value is not None]
+    supplied = {name: value for name, value in filters.items() if value is not None}
+    error = _validate_fact_mode(selected, supplied, connect_to)
+    if error is None and query is not None and not query.strip():
+        error = "query cannot be empty"
+    if error:
+        return error_response(ErrorCode.INVALID_INPUT, error)
+
+    if query is not None:
+        return await search_facts(query=query, limit=limit, deps=deps)
+    if entity is not None:
+        return await get_entity(name=entity, entity_type=subject_type, deps=deps)
+    if neighbors_of is not None:
+        return await get_neighbors(entity=neighbors_of, entity_type=subject_type, deps=deps)
+    if connect_from is not None:
+        return await find_connections(
+            source_entity=connect_from,
+            target_entity=connect_to,
+            source_type=subject_type,
+            target_type=object_type,
+            max_depth=max_depth,
+            limit=limit,
+            deps=deps,
+        )
+    if supplied:
+        return await query_facts(**supplied, limit=limit, deps=deps)
+    return await list_facts(limit=limit, deps=deps)
+
+
+def _validate_fact_mode(
+    selected: list[str], supplied: Iterable[str], connect_to: str | None
+) -> str | None:
+    """Return an error message if the arguments mix incompatible lookups."""
+    if len(selected) > 1:
+        return f"{' and '.join(selected)} cannot be combined"
+    if connect_to is not None and selected != ["connect_from"]:
+        return "connect_to requires connect_from"
+    if not selected:
+        return None
+    mode = selected[0]
+    allowed = {
+        "query": (),
+        "entity": ("subject_type",),
+        "neighbors_of": ("subject_type",),
+        "connect_from": ("subject_type", "object_type"),
+    }[mode]
+    rejected = [name for name in supplied if name not in allowed]
+    return f"{mode} cannot be combined with {', '.join(rejected)}" if rejected else None

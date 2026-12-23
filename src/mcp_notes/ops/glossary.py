@@ -1,15 +1,18 @@
 """Glossary management operations.
 
-Tools:
+Operations:
 - add_glossary_entry: Add a new glossary entry
 - lookup_term: Exact lookup by term or alias
 - search_glossary: Semantic search for glossary entries
 - list_glossary: List all glossary entries
 - update_glossary_entry: Update an existing entry
 - delete_glossary_entry: Delete an entry
+- query_glossary: Look up, search or list, depending on the arguments
+- set_glossary_entry: Update an entry, or create it if it does not exist
 """
 
 import logging
+from uuid import UUID
 
 from vector_core import UNSET, UnsetType, is_set, validate_limit
 from vector_core.errors import ErrorCode, error_response
@@ -289,3 +292,71 @@ async def delete_glossary_entry(term_or_id: str, *, deps: Deps = DEFAULT_DEPS) -
         logger.warning(f"Failed to mark fact sources as deleted: {e}")
 
     return {"success": True, "deleted_term": term, "deleted_id": str(entry_id)}
+
+
+async def query_glossary(
+    query: str | None = None,
+    term: str | None = None,
+    domain: str | None = None,
+    limit: int = 20,
+    *,
+    deps: Deps = DEFAULT_DEPS,
+) -> list[dict] | dict:
+    """Look up an exact term, search by meaning, or list entries."""
+    if term is not None:
+        if query is not None or domain is not None:
+            return error_response(
+                ErrorCode.INVALID_INPUT, "term cannot be combined with query or domain"
+            )
+        return await lookup_term(term=term, deps=deps)
+    if query is not None:
+        error = _require_text(query, "query")
+        return error or await search_glossary(query=query, domain=domain, limit=limit, deps=deps)
+    return await list_glossary(domain=domain, limit=limit, deps=deps)
+
+
+async def set_glossary_entry(
+    term_or_id: str,
+    term: str | None = None,
+    expansion: str | None = None,
+    definition: str | None = None,
+    domain: str | None | UnsetType = UNSET,
+    aliases: list[str] | None | UnsetType = UNSET,
+    *,
+    deps: Deps = DEFAULT_DEPS,
+) -> dict:
+    """Update the supplied fields of an entry, or create it if it does not exist."""
+    if deps.get_glossary_store().find_by_term_or_id(term_or_id):
+        return await update_glossary_entry(
+            term_or_id=term_or_id,
+            term=term,
+            expansion=expansion,
+            definition=definition,
+            domain=domain,
+            aliases=aliases,
+            deps=deps,
+        )
+    # A rename or a UUID can only refer to an entry that should already exist.
+    if term is not None or _is_uuid(term_or_id):
+        return error_response(ErrorCode.GLOSSARY_NOT_FOUND, f"Entry not found: {term_or_id}")
+    if expansion is None or definition is None:
+        return error_response(
+            ErrorCode.INVALID_INPUT,
+            f"Entry not found: {term_or_id}. A new entry needs an expansion and a definition",
+        )
+    return await add_glossary_entry(
+        term=term_or_id,
+        expansion=expansion,
+        definition=definition,
+        domain=domain if is_set(domain) else None,
+        aliases=aliases if is_set(aliases) else None,
+        deps=deps,
+    )
+
+
+def _is_uuid(value: str) -> bool:
+    try:
+        UUID(value)
+    except ValueError:
+        return False
+    return True

@@ -1,5 +1,49 @@
 # Changelog
 
+## [2.0.0] - 2026-12-22
+
+### Changed
+
+- **Breaking:** The MCP server provides 13 tools instead of 39.
+
+  | Removed | Use instead |
+  |---------|-------------|
+  | `find_similar_notes` | `search_notes(similar_to=...)` |
+  | `get_note_links`, `get_note_history` | `read_note(include_links=true, include_history=true)` |
+  | `restore_note_version` | `update_note(restore_version=...)` |
+  | `list_tags`, `rename_tag`, `merge_tags`, `list_categories`, `move_category` | `organize_notes(action=...)` |
+  | `lookup_term`, `search_glossary`, `list_glossary` | `query_glossary` |
+  | `add_glossary_entry`, `update_glossary_entry`, `delete_glossary_entry` | `manage_glossary(action=...)` |
+  | `list_facts`, `search_facts`, `get_entity`, `get_neighbors`, `find_connections` | `query_facts` |
+  | `add_fact`, `add_facts_batch`, `update_fact`, `delete_fact` | `manage_facts(action=...)` |
+  | `check_fact_integrity`, `get_source_statistics`, `get_facts_with_stale_sources` | `manage_facts(action="verify")` |
+  | `revalidate_fact_sources` | `manage_facts(action="revalidate")` |
+  | `check_note_health`, `get_embedding_status` | `get_status` |
+  | `reindex_notes`, `index_facts` | `index_notes` |
+
+- **Breaking:** CLI commands are consolidated. A removed command name now starts a search.
+
+  | Removed | Use instead |
+  |---------|-------------|
+  | `notes similar ID` | `notes --similar ID` |
+  | `notes gloss ls`, `search`, `lookup` | `notes gloss [QUERY] [--exact]` |
+  | `notes gloss add`, `update` | `notes gloss set` |
+  | `notes facts ls`, `query`, `search` | `notes facts [QUERY]` with filters |
+  | `notes facts entity`, `neighbors`, `connections` | `notes facts --entity`, `--neighbors`, `--from` |
+  | `notes facts add-batch FILE`, `update` | `notes facts add -F FILE`, `notes facts edit` |
+  | `notes integrity` | `notes facts verify` |
+  | `notes report`, `notes facts index` | `notes status`, `notes ls`, `notes index` |
+
+- `notes index` and `index_notes` cover notes, facts, and glossary entries, and return separate counts for each. Startup indexing still covers notes only.
+- `notes status` and `get_status` list up to 20 orphan notes.
+- `notes show ID --history` and `read_note` return the restorable versions of a deleted note.
+- `query_facts` returns 20 facts by default instead of 50.
+- The bundled skill is shorter.
+
+### Removed
+
+- **Breaking:** All seven `notes://` MCP resources and their update notifications. Use `get_status`, `list_notes`, and `organize_notes`.
+
 ## [1.5.1] - 2026-12-22
 
 ### Changed

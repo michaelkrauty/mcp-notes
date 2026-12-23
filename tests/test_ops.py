@@ -1,21 +1,16 @@
 """The CLI and MCP adapters share operations, not transport dependencies."""
 
-import importlib
 import inspect
-import json
 import subprocess
 import sys
-from datetime import UTC, datetime
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
 from uuid import uuid4
 
 import pytest
+from vector_core.glossary import GlossaryStore
 
 from mcp_notes import server
-from mcp_notes.__main__ import EXPECTED_TOOLS
-from mcp_notes.models import NoteSummary
-from mcp_notes.ops import Deps, facts, health, notes, reports, tags
+from mcp_notes.ops import Deps, facts, glossary, health, notes, search, tags
 
 
 def test_import_all_ops_without_mcp():
@@ -31,17 +26,21 @@ assert 'mcp_notes.tools' not in sys.modules
     subprocess.run([sys.executable, "-c", code], check=True)
 
 
-def test_transport_and_operation_arguments_align():
-    for name in EXPECTED_TOOLS:
-        wrapper = getattr(server, name)
-        module = importlib.import_module(wrapper.__module__.replace(".tools.", ".ops."))
-        params = dict(inspect.signature(wrapper).parameters)
-        if name not in ("add_fact", "update_fact"):
-            params.pop("context", None)
-        operation = dict(inspect.signature(getattr(module, name)).parameters)
-        assert operation.pop("deps").kind == inspect.Parameter.KEYWORD_ONLY
-        operation.pop("dry_run", None)
-        assert params == operation, name
+def test_shared_dispatchers_have_the_same_arguments():
+    for tool, operation in (
+        (server.search_notes, search.search_notes),
+        (server.list_notes, search.list_notes),
+        (server.read_note, notes.read_note),
+        (server.create_note, notes.create_note),
+        (server.delete_note, notes.delete_note),
+        (server.query_glossary, glossary.query_glossary),
+        (server.query_facts, facts.find_facts),
+        (server.get_status, health.get_status),
+        (server.index_notes, health.index_notes),
+    ):
+        params = dict(inspect.signature(operation).parameters)
+        assert params.pop("deps").kind == inspect.Parameter.KEYWORD_ONLY
+        assert dict(inspect.signature(tool).parameters) == params, tool.__name__
 
 
 async def test_invalid_input_never_prepares_collection():
@@ -68,41 +67,65 @@ async def test_operation_owns_collection_guard():
     guard.__aexit__.assert_awaited_once()
 
 
-async def test_incremental_index_and_legacy_reindex():
-    indexer = MagicMock(index_all=AsyncMock(return_value=Mock()))
-    deps = Deps(get_indexer=AsyncMock(return_value=indexer))
-    await health.index_notes(deps=deps)
-    indexer.index_all.assert_awaited_once_with(force=False)
-    await health.reindex_notes(deps=deps)
-    indexer.index_all.assert_awaited_with(force=True)
-
-
-async def test_reports_match_resource_data(monkeypatch):
-    now = datetime.now(UTC)
-    item = NoteSummary(
-        id=uuid4(), title="Example", tags=["one"], category="work", created=now, modified=now
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize(
+    ("notes_healthy", "facts_total", "healthy"),
+    [(True, 2, True), (False, 2, False), (True, 3, None)],
+)
+async def test_index_reports_every_store(force, notes_healthy, facts_total, healthy):
+    status = Mock(index_healthy=notes_healthy, model_dump=lambda mode: {"total_notes": 1})
+    note_indexer = MagicMock(index_all=AsyncMock(return_value=status))
+    fact_indexer = Mock(index_all=AsyncMock(return_value={"total": facts_total, "indexed": 2}))
+    glossary_indexer = Mock(index_all=AsyncMock(return_value=4))
+    getter = AsyncMock(return_value=note_indexer)
+    result = await health.index_notes(
+        force,
+        deps=Deps(
+            get_indexer=getter,
+            mutation_indexer=getter,
+            get_fact_indexer=AsyncMock(return_value=fact_indexer),
+            get_glossary_indexer=AsyncMock(return_value=glossary_indexer),
+        ),
     )
-    store = Mock()
-    store.list_all.return_value = [item]
-    store.count.return_value = 1
-    store.get_parse_errors.return_value = [
-        SimpleNamespace(path="bad", error_type="yaml", message="invalid")
-    ]
-    links = Mock()
-    links.get_orphan_notes.return_value = [item]
-    links.get_all_broken_links.return_value = []
-    deps = Deps(get_store=lambda: store, get_links=lambda: links)
-    monkeypatch.setattr(server, "get_store", deps.get_store)
-    monkeypatch.setattr(server, "get_links", deps.get_links)
-    for name in reports.__all__:
-        fn = getattr(server, name, None) or getattr(server, name + "_resource")
-        resource = json.loads(await fn())
-        data = await getattr(reports, name)(deps=deps)
-        if name == "get_notes_index":
-            assert resource.pop("last_indexed") and data.pop("last_indexed")
-        assert data == resource, name
-    assert await reports.get_tags(deps=deps) == [{"name": "one", "count": 1}]
-    assert (await reports.get_parse_errors(deps=deps))[0]["path"] == "bad"
+    for indexer in (note_indexer, fact_indexer, glossary_indexer):
+        indexer.index_all.assert_awaited_once_with(force=force)
+    assert result == {
+        "notes": {"total_notes": 1},
+        "facts": {"total": facts_total, "indexed": 2},
+        "glossary": {"indexed": 4},
+        # Facts already indexed are not counted by an incremental pass.
+        "index_healthy": not force if healthy is None else healthy,
+    }
+
+
+async def test_set_glossary_entry_creates_then_updates(tmp_path):
+    store = GlossaryStore(db_path=tmp_path / "glossary.db")
+    deps = Deps(
+        get_glossary_store=lambda: store,
+        get_integrity_manager=Mock(),
+        get_glossary_indexer=AsyncMock(),
+        mutation_indexer=AsyncMock(return_value=MagicMock()),
+    )
+    created = await glossary.set_glossary_entry(
+        "API", expansion="Interface", definition="Definition", aliases=["port"], deps=deps
+    )
+    assert created["term"] == "API" and created["domain"] is None
+    updated = await glossary.set_glossary_entry("port", domain="software", deps=deps)
+    assert updated["id"] == created["id"] and updated["definition"] == "Definition"
+    renamed = await glossary.set_glossary_entry(
+        created["id"], term="REST", domain=None, aliases=None, deps=deps
+    )
+    assert (renamed["term"], renamed["domain"], renamed["aliases"]) == ("REST", None, [])
+
+    missing = await glossary.set_glossary_entry("new", expansion="Only", deps=deps)
+    assert missing["error_code"] == "invalid_input"
+    for term_or_id, fields in (("new", {"term": "other"}), (str(uuid4()), {})):
+        result = await glossary.set_glossary_entry(
+            term_or_id, expansion="E", definition="D", **fields, deps=deps
+        )
+        assert result["error_code"] == "glossary_not_found"
+    assert len(store.list_all()) == 1
+    store.close()
 
 
 @pytest.mark.parametrize("store_name", ["_fact_store", "_glossary_store"])

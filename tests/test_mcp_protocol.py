@@ -1,22 +1,18 @@
 from __future__ import annotations
 
-import asyncio
 import sys
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
 from mcp import Client
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.server import MCPServer
-from mcp.server.mcpserver import Context
-from mcp.shared.subscriptions import ResourceUpdated
 from mcp.types import TextContent
+from vector_core import UNSET
 
 from mcp_notes import __version__
 from mcp_notes.__main__ import EXPECTED_TOOLS, mcp
-from mcp_notes.app import NOTE_RESOURCE_URIS
 from mcp_notes.settings import settings
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -64,19 +60,9 @@ async def test_server_supports_modern_and_legacy_protocols(
             }
         }
 
-        resources = await modern.list_resources()
-        assert {str(resource.uri) for resource in resources.resources} == {
-            "notes://broken-links",
-            "notes://categories",
-            "notes://index",
-            "notes://orphans",
-            "notes://parse-errors",
-            "notes://recent",
-            "notes://tags",
-        }
-        assert resources.result_type == "complete"
-        assert resources.ttl_ms == 0
-        assert resources.cache_scope == "private"
+        assert len(tool_names) == 13
+        assert (await modern.list_resources()).resources == []
+        assert (await modern.list_resource_templates()).resource_templates == []
         await assert_safe_tool_dispatch(modern)
 
     async with Client(mcp, mode="legacy", cache=None) as legacy:
@@ -89,68 +75,23 @@ async def test_server_supports_modern_and_legacy_protocols(
 
 
 @pytest.mark.asyncio
-async def test_note_mutation_publishes_resource_update(
+async def test_glossary_update_distinguishes_omitted_from_null(
     monkeypatch: pytest.MonkeyPatch,
-    mock_collection_mutation,
 ) -> None:
-    from mcp_notes.tools import notes as notes_tools  # noqa: PLC0415
-
-    service = SimpleNamespace(
-        create=AsyncMock(
-            return_value=SimpleNamespace(
-                success=True,
-                to_dict=lambda: {"id": "test-note"},
-            )
-        )
-    )
-
-    async def get_service() -> SimpleNamespace:
-        return service
-
+    update = AsyncMock(return_value={"id": "entry"})
     monkeypatch.setattr(settings, "auto_index", False)
-    monkeypatch.setattr(notes_tools, "get_note_service", get_service)
+    monkeypatch.setattr("mcp_notes.ops.glossary.update_glossary_entry", update)
 
     async with Client(mcp, cache=None) as client:
-        create_tool = next(
-            tool for tool in (await client.list_tools()).tools if tool.name == "create_note"
-        )
-        assert "context" not in create_tool.input_schema["properties"]
-
-        async with client.listen(resource_subscriptions=["notes://index"]) as subscription:
-            result = await client.call_tool(
-                "create_note",
-                {"title": "Test", "content": "No note data is written."},
-            )
-            event = await asyncio.wait_for(anext(subscription), timeout=1)
-
-    assert not result.is_error
-    assert event == ResourceUpdated(uri="notes://index")
-
-
-@pytest.mark.asyncio
-async def test_bulk_mutation_notifies_before_reindex_failure(
-    monkeypatch: pytest.MonkeyPatch,
-    mock_collection_mutation,
-) -> None:
-    from mcp_notes.tools import tags as tags_tools  # noqa: PLC0415
-
-    store = MagicMock()
-    store.list_all.return_value = [SimpleNamespace(id="note-id", title="Test", tags=["old-tag"])]
-    git = MagicMock()
-    indexer = SimpleNamespace(index_all=AsyncMock(side_effect=RuntimeError("index failed")))
-    context = MagicMock(spec=Context)
-    context.notify_resource_updated = AsyncMock()
-
-    monkeypatch.setattr(tags_tools, "get_store", lambda: store)
-    monkeypatch.setattr(tags_tools, "get_git", lambda: git)
-    monkeypatch.setattr(tags_tools, "get_indexer", AsyncMock(return_value=indexer))
-
-    with pytest.raises(RuntimeError, match="index failed"):
-        await tags_tools.rename_tag("old-tag", "new-tag", context)
-
-    assert [
-        invocation.args[0] for invocation in context.notify_resource_updated.await_args_list
-    ] == list(NOTE_RESOURCE_URIS)
+        arguments = {"action": "update", "term_or_id": "API"}
+        await client.call_tool("manage_glossary", {**arguments, "definition": "New"})
+        assert update.await_args.kwargs["domain"] is UNSET
+        assert update.await_args.kwargs["aliases"] is UNSET
+        await client.call_tool("manage_glossary", {**arguments, "domain": None, "aliases": None})
+        assert update.await_args.kwargs["domain"] is None
+        assert update.await_args.kwargs["aliases"] is None
+        result = await client.call_tool("manage_glossary", {"action": "rename"})
+        assert result.is_error
 
 
 @pytest.mark.asyncio

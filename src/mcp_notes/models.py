@@ -73,14 +73,6 @@ class CategoryInfo(BaseModel):
     children: list["CategoryInfo"] = Field(default_factory=list)
 
 
-class NotesIndex(BaseModel):
-    """Full notes index for MCP resource."""
-
-    notes: list[NoteSummary]
-    total: int
-    last_indexed: datetime | None = None
-
-
 class IndexStatus(BaseModel):
     """Indexing status information."""
 
