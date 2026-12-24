@@ -10,10 +10,10 @@ from uuid import UUID, uuid4
 import pytest
 from vector_core.storage.embedding_migration import active_embedding_collection
 
-from mcp_notes.server import (
+from mcp_notes.services.note_service import NoteService
+from mcp_notes.settings import settings
+from mcp_notes.singletons import (
     cleanup_async_resources,
-    create_note,
-    delete_note,
     get_fact_store,
     get_git,
     get_glossary_store,
@@ -21,26 +21,26 @@ from mcp_notes.server import (
     get_links,
     get_search,
     get_store,
-    index_notes,
-    list_notes,
-    read_note,
-    search_notes,
-    update_note,
 )
-from mcp_notes.services.note_service import NoteService
-from mcp_notes.settings import settings
 from tests.tool_calls import (
     check_note_health,
+    create_note,
+    delete_note,
     find_similar_notes,
     get_facts_with_stale_sources,
     get_note_history,
     get_note_links,
+    index_notes,
     list_categories,
+    list_notes,
     list_tags,
     merge_tags,
     move_category,
+    read_note,
     rename_tag,
     restore_note_version,
+    search_notes,
+    update_note,
 )
 
 from .conftest import requires_full_stack
@@ -467,11 +467,10 @@ class TestListNotes:
     async def test_list_notes_invalid_sort_by(self, tmp_notes_dir):
         """An unsupported sort_by returns a clear error instead of silently not sorting."""
         result = await list_notes(sort_by="date")
-        assert len(result) == 1
-        assert result[0]["error_code"] == "invalid_input"
-        assert "sort_by" in result[0]["message"]
+        assert result["error_code"] == "invalid_input"
+        assert "sort_by" in result["message"]
         # Lists every supported value so the caller can correct itself
-        assert "modified, created, title" in result[0]["message"]
+        assert "modified, created, title" in result["message"]
 
     @pytest.mark.asyncio
     async def test_list_notes_invalid_sort_by_fails_fast(self, monkeypatch):
@@ -482,7 +481,7 @@ class TestListNotes:
 
         monkeypatch.setattr("mcp_notes.tools.search.get_store", boom)
         result = await list_notes(sort_by="nope")
-        assert result[0]["error_code"] == "invalid_input"
+        assert result["error_code"] == "invalid_input"
 
     @pytest.mark.asyncio
     async def test_list_notes_sort_by_title(self, tmp_notes_dir):
@@ -503,11 +502,10 @@ class TestGetFactsWithStaleSources:
     async def test_invalid_status(self, tmp_notes_dir):
         """An unsupported status returns a clear error instead of an empty result."""
         result = await get_facts_with_stale_sources(status="active")
-        assert len(result) == 1
-        assert result[0]["error_code"] == "invalid_input"
-        assert "status" in result[0]["message"]
+        assert result["error_code"] == "invalid_input"
+        assert "status" in result["message"]
         # Lists every supported value so the caller can correct itself
-        assert "deleted, modified, all" in result[0]["message"]
+        assert "deleted, modified, all" in result["message"]
 
     @pytest.mark.asyncio
     async def test_invalid_status_fails_fast(self, monkeypatch):
@@ -518,7 +516,7 @@ class TestGetFactsWithStaleSources:
 
         monkeypatch.setattr("mcp_notes.tools.facts.get_integrity_manager", boom)
         result = await get_facts_with_stale_sources(status="nope")
-        assert result[0]["error_code"] == "invalid_input"
+        assert result["error_code"] == "invalid_input"
 
     @pytest.mark.asyncio
     async def test_valid_status_returns_list(self, tmp_notes_dir):
@@ -548,9 +546,7 @@ class TestListTags:
         )
 
         results = await list_tags()
-        # Tags should include python and testing
-        tag_names = [t.get("name") or t.get("tag") for t in results]
-        assert "python" in tag_names or any("python" in str(t) for t in results)
+        assert results == [{"name": "python", "count": 1}, {"name": "testing", "count": 1}]
 
 
 @pytest.mark.usefixtures("offline_collection")
@@ -560,8 +556,7 @@ class TestListCategories:
     @pytest.mark.asyncio
     async def test_list_categories_empty(self, tmp_notes_dir):
         """List categories on empty store."""
-        results = await list_categories()
-        assert isinstance(results, list) or isinstance(results, dict)
+        assert await list_categories() == []
 
     @pytest.mark.asyncio
     async def test_list_categories_with_notes(self, tmp_notes_dir):
@@ -573,8 +568,7 @@ class TestListCategories:
         )
 
         results = await list_categories()
-        # Should have some category info
-        assert results is not None
+        assert results == [{"path": "work/projects", "count": 1}]
 
 
 @pytest.mark.usefixtures("offline_collection")
@@ -585,9 +579,8 @@ class TestFindSimilarNotes:
     async def test_find_similar_invalid_uuid(self, tmp_notes_dir):
         """Find similar with invalid UUID."""
         result = await find_similar_notes("not-a-uuid")
-        assert len(result) == 1
-        assert "error_code" in result[0]
-        assert "Invalid UUID" in result[0]["message"]
+        assert result["error_code"] == "invalid_uuid"
+        assert "Invalid UUID" in result["message"]
 
     @pytest.mark.asyncio
     async def test_find_similar_returns_list(self, tmp_notes_dir):
@@ -610,8 +603,7 @@ class TestGetNoteHistory:
     async def test_get_history_invalid_uuid(self, tmp_notes_dir):
         """Get history with invalid UUID."""
         result = await get_note_history("not-a-uuid")
-        assert len(result) == 1
-        assert "error_code" in result[0]
+        assert result["error_code"] == "invalid_uuid"
 
     @pytest.mark.asyncio
     async def test_get_history_returns_list(self, tmp_notes_dir):
@@ -743,7 +735,7 @@ class TestIndexNotes:
         assert result["index_healthy"] is True
         assert result["notes"]["total_notes"] == 0
         assert result["facts"]["total"] == 0
-        assert result["glossary"] == {"indexed": 0}
+        assert result["glossary"] == {"total": 0, "indexed": 0}
 
     @pytest.mark.asyncio
     async def test_index_covers_notes_facts_and_glossary(self, tmp_notes_dir, offline_collection):
@@ -756,7 +748,7 @@ class TestIndexNotes:
         assert result["index_healthy"] is True
         assert result["notes"]["indexed_notes"] == 1
         assert result["facts"]["indexed"] == result["facts"]["total"] == 1
-        assert result["glossary"] == {"indexed": 1}
+        assert result["glossary"] == {"total": 1, "indexed": 1}
 
         indexer = await get_indexer()
         collection = await active_embedding_collection(
@@ -764,6 +756,14 @@ class TestIndexNotes:
         )
         points, _ = await offline_collection.scroll(collection, limit=100)
         assert {"note", "fact", "glossary"} <= {p.payload["type"] for p in points}
+
+        # Everything is up to date now, which is healthy although nothing is indexed.
+        result = await index_notes()
+        assert result["index_healthy"] is True
+        assert result["facts"]["indexed"] == result["facts"]["failed"] == 0
+        assert result["glossary"] == {"total": 1, "indexed": 0}
+        result = await index_notes(force=True)
+        assert result["facts"]["indexed"] == result["glossary"]["indexed"] == 1
 
 
 @pytest.mark.usefixtures("offline_collection")

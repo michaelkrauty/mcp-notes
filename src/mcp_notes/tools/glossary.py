@@ -5,6 +5,7 @@ from typing import Literal
 
 from pydantic.json_schema import PydanticJsonSchemaWarning
 from vector_core import UNSET, UnsetType, is_set
+from vector_core.mcp import wrap_mcp_error_envelope
 
 from mcp_notes.app import mcp
 from mcp_notes.ops import Deps
@@ -16,7 +17,8 @@ from mcp_notes.singletons import (
     get_search,
 )
 from mcp_notes.tools import mutation
-from mcp_notes.tools.validation import missing_arguments
+from mcp_notes.tools.annotations import DESTRUCTIVE, READ_ONLY, Limit
+from mcp_notes.tools.errors import missing_arguments, report_exceptions, unexpected_arguments
 
 # Suppress warning for UNSET sentinel (intentionally non-JSON-serializable)
 warnings.filterwarnings(
@@ -37,13 +39,15 @@ def _deps() -> Deps:
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
+@wrap_mcp_error_envelope
+@report_exceptions
 async def query_glossary(
     query: str | None = None,
     term: str | None = None,
     domain: str | None = None,
-    limit: int = 20,
-) -> list[dict] | dict:
+    limit: Limit = 20,
+) -> dict:
     """
     Look up a term, search entries by meaning, or list all entries.
 
@@ -58,7 +62,9 @@ async def query_glossary(
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=DESTRUCTIVE)
+@wrap_mcp_error_envelope
+@report_exceptions
 async def manage_glossary(
     action: Literal["add", "update", "delete"],
     term_or_id: str | None = None,
@@ -81,6 +87,8 @@ async def manage_glossary(
         aliases: Alternative terms, replacing existing ones ([] or null clears)
     """
     if action == "add":
+        if error := unexpected_arguments(action, term_or_id=term_or_id):
+            return error
         if term is None or expansion is None or definition is None:
             return missing_arguments(action, term=term, expansion=expansion, definition=definition)
         return await _ops.add_glossary_entry(
@@ -94,7 +102,15 @@ async def manage_glossary(
     if term_or_id is None:
         return missing_arguments(action, term_or_id=term_or_id)
     if action == "delete":
-        return await _ops.delete_glossary_entry(term_or_id=term_or_id, deps=_deps())
+        error = unexpected_arguments(
+            action,
+            term=term,
+            expansion=expansion,
+            definition=definition,
+            domain=domain,
+            aliases=aliases,
+        )
+        return error or await _ops.delete_glossary_entry(term_or_id=term_or_id, deps=_deps())
     return await _ops.update_glossary_entry(
         term_or_id=term_or_id,
         term=term,

@@ -28,6 +28,7 @@ from vector_core import (
     generate_point_id,
 )
 from vector_core.embeddings.global_vocab import GlobalVocabulary
+from vector_core.errors import CircuitBreakerOpenError
 from vector_core.storage.embedding_fragments import (
     FRAGMENT_KEY,
     fragment_point,
@@ -40,6 +41,7 @@ from vector_core.storage.embedding_migration import (
     embedding_collection_lock,
 )
 from vector_core.storage.embedding_sources import stored_embedding_text
+from vector_core.storage.qdrant import sparse_indices
 
 from mcp_notes.indexing.chunker import chunk_note, generate_note_summary
 from mcp_notes.indexing.migration import NotesMigration
@@ -56,6 +58,8 @@ NOTE_INDEX_VERSION = "complete-spans-v1"
 # Payload field naming the notes directory that wrote a note or chunk point.
 # Not part of the note hash or index policy, so adding it reindexes nothing.
 NOTES_ROOT_KEY = "notes_root"
+
+_NOTE_POINTS = FieldCondition(key="type", match=MatchAny(any=["note", "chunk"]))
 
 # Physical names of migrated generations this process published and then
 # registered with the vocabulary. Process-wide, because the indexer a search
@@ -251,17 +255,30 @@ class NoteIndexer:
             ],
         )
 
-    async def index_all(self, force: bool = False) -> IndexStatus:
-        """Index notes into a compatible generation under the collection lock."""
-        async with self.collection_operation():
-            return await self._index_all(force=force)
+    async def index_all(
+        self, force: bool = False, *, retry_timeout: float | None = None
+    ) -> IndexStatus:
+        """Index notes into a compatible generation under the collection lock.
 
-    async def _index_all(self, force: bool = False) -> IndexStatus:
+        ``retry_timeout`` replaces how long each embedding request is retried,
+        for a caller that someone waits for.
+        """
+        async with self.collection_operation():
+            return await self._index_all(force=force, retry_timeout=retry_timeout)
+
+    async def _index_all(
+        self, force: bool = False, *, retry_timeout: float | None = None
+    ) -> IndexStatus:
         """
         Index all notes using two-pass GlobalVocabulary pattern.
 
         Pass 1: Collect tokens from all content and register with GlobalVocabulary
         Pass 2: Generate embeddings and sparse vectors, upsert to Qdrant
+
+        A note that is left as it is contributes the tokens its points hold: an
+        earlier release may have split its text differently, and a later write
+        retires what is stored. A note whose points hold no usable keywords, as
+        after the vocabulary was deleted, is indexed again.
 
         Between the passes, notes whose markdown file is gone are removed from
         the index; pass 1 has already left them out of the registration, and
@@ -271,6 +288,7 @@ class NoteIndexer:
 
         Args:
             force: If True, reindex everything. If False, incremental update.
+            retry_timeout: See index_all()
 
         Returns:
             IndexStatus with results
@@ -279,9 +297,14 @@ class NoteIndexer:
         await self.ensure_collection()
 
         # Notes with points before pass 2, including chunk-only groups
-        stored = await self._stored_note_ids()
-        # Get existing indexed notes
-        indexed = {} if force else await self._get_indexed_hashes()
+        held: dict[str, list[set[str]]] = {}
+        indexed: dict[str, str] = {}
+        if force:
+            stored = await self._stored_note_ids()
+        else:
+            held, unusable = await self._stored_documents()
+            stored = held.keys() | unusable
+            indexed = await self._get_indexed_hashes()
 
         # Single pass: collect notes to index AND tokens for GlobalVocabulary
         # (Previously iterated twice - once for notes, once for tokens)
@@ -292,30 +315,23 @@ class NoteIndexer:
 
         for parsed, category in self.note_store.iter_all():
             total_notes += 1
-            seen.add(str(parsed.id))
-            note_hash = self._hash_note(parsed, category)
+            note_id = str(parsed.id)
+            seen.add(note_id)
 
-            # Collect tokens for GlobalVocabulary (needs ALL notes for IDF statistics)
+            # GlobalVocabulary needs ALL notes for IDF statistics
+            if note_id in held and indexed.get(note_id) == self._hash_note(parsed, category):
+                tokens_per_doc.extend(held[note_id])
+                continue
+
+            # Keep the registered sets in case pass 2 does not finish the note
             note_tokens = self._note_token_sets(parsed)
             tokens_per_doc.extend(note_tokens)
-
-            # Check if this note needs indexing; keep its registered sets in
-            # case pass 2 does not finish it
-            if force or str(parsed.id) not in indexed or indexed[str(parsed.id)] != note_hash:
-                notes_to_index.append((parsed, category, note_tokens))
+            notes_to_index.append((parsed, category, note_tokens))
 
         # Register this codebase's vocabulary
         self.global_vocab.register_codebase(NOTES_CODEBASE_ID, tokens_per_doc)
 
-        # For vocabulary reconciliation; force mode first clears what it rewrites
-        previously_stored = stored - seen if force else stored
-        if force:
-            # Clear the groups pass 2 rewrites from this store's source notes.
-            # Other stored groups are another root's, or have no readable
-            # source and are left to _remove_vanished_notes.
-            for note_id in stored & seen:
-                await self._delete_note_points(UUID(note_id))
-        else:
+        if not force:
             await self._mark_notes_root(stored & seen)
         removed, vanished_removed = await self._remove_vanished_notes(
             stored - seen, found_notes=bool(seen), force=force
@@ -332,40 +348,11 @@ class NoteIndexer:
                 index_healthy=not pending and vanished_removed,
             )
 
-        # Pass 2: Index notes with embeddings and sparse vectors
-        indexed_count = 0
-        started = 0
-        finished: set[UUID] = set()
-        try:
-            for parsed, category, _ in notes_to_index:
-                started += 1
-                try:
-                    new_chunk_count = await self._index_note(parsed, category)
-                    if not force:
-                        # Incremental re-index can shrink a note; upsert replaces
-                        # same-ID chunks but cannot remove the chunks left over from a
-                        # previous, larger version. Prune them. In force mode the
-                        # owned groups were cleared, so no orphans are possible.
-                        await self._delete_orphan_chunks(parsed.id, new_chunk_count)
-                    await self._complete_note_index(parsed, category)
-                    finished.add(parsed.id)
-                    pending.discard(str(parsed.id))
-                    indexed_count += 1
-                except Exception as e:
-                    logger.error(f"Failed to index note {parsed.id}: {e}")
-        finally:
-            # Runs on cancellation too, best-effort: an interrupted pass leaves
-            # the current note part written and later notes unwritten, all
-            # registered by pass 1 as if indexed.
-            await self._reconcile_unfinished_notes(
-                [
-                    (parsed.id, registered, position < started)
-                    for position, (parsed, _, registered) in enumerate(notes_to_index)
-                    if parsed.id not in finished
-                ],
-                previously_stored,
-            )
-
+        finished, error = await self._index_changed_notes(
+            notes_to_index, stored, replace=force, retry_timeout=retry_timeout
+        )
+        indexed_count = len(finished)
+        pending -= {str(note_id) for note_id in finished}
         logger.info(f"Indexed {indexed_count}/{len(notes_to_index)} notes")
 
         # Account for notes that were already up to date (skipped this pass) plus
@@ -386,7 +373,62 @@ class NoteIndexer:
             indexed_notes=indexed_notes,
             last_indexed=datetime.now(UTC),
             index_healthy=index_healthy,
+            error=error,
         )
+
+    async def _index_changed_notes(
+        self,
+        notes: list[tuple[ParsedNote, str | None, list[set[str]]]],
+        previously_stored: set[str],
+        *,
+        replace: bool,
+        retry_timeout: float | None,
+    ) -> tuple[list[UUID], str | None]:
+        """Pass 2 of index_all: write these notes, given their registered token sets.
+
+        An embedding outage ends it, as every other note would wait it out in turn.
+
+        Returns:
+            The notes whose points are complete, and the outage, if any
+        """
+        started = 0
+        finished: list[UUID] = []
+        outage = None
+        try:
+            for parsed, category, _ in notes:
+                started += 1
+                try:
+                    new_chunk_count = await self._index_note(
+                        parsed, category, replace=replace, retry_timeout=retry_timeout
+                    )
+                    if not replace:
+                        # Incremental re-index can shrink a note; upsert replaces
+                        # same-ID chunks but cannot remove the chunks left over from a
+                        # previous, larger version. Prune them.
+                        await self._delete_orphan_chunks(parsed.id, new_chunk_count)
+                    await self._complete_note_index(parsed, category)
+                    finished.append(parsed.id)
+                except CircuitBreakerOpenError as e:
+                    remaining = len(notes) - started
+                    logger.error(f"Embedding unavailable, leaving out {remaining} more notes: {e}")
+                    outage = str(e)
+                    break
+                except Exception as e:
+                    logger.error(f"Failed to index note {parsed.id}: {e}")
+        finally:
+            # Runs on cancellation too, best-effort: an interrupted pass leaves
+            # the current note part written and later notes unwritten, all
+            # registered by pass 1 as if indexed.
+            complete = set(finished)
+            await self._reconcile_unfinished_notes(
+                [
+                    (parsed.id, registered, position < started)
+                    for position, (parsed, _, registered) in enumerate(notes)
+                    if parsed.id not in complete
+                ],
+                previously_stored,
+            )
+        return finished, outage
 
     # ------------------------------------------------------------------
     # Sparse vocabulary accounting
@@ -410,8 +452,9 @@ class NoteIndexer:
     #
     # As in index_all, each canonical point is one vocabulary document: the
     # summary, whose text ``_index_note`` stores in ``embedding_text``, and
-    # each chunk, stored in ``content``. The removal side reads that stored
-    # text back, so adding and retiring a note tokenize the same text and
+    # each chunk, stored in ``content``. The removal side reads the tokens back
+    # from the point's sparse vector (see registered_tokens()), so adding and
+    # retiring a note count the same tokens, whichever release indexed it, and
     # repeated edits cannot leak document frequency. Derived fragments are
     # dense slices of the same text, not further documents.
     # ------------------------------------------------------------------
@@ -422,20 +465,17 @@ class NoteIndexer:
         texts.extend(chunk.content for chunk in chunk_note(parsed, self.embedder))
         return [set(self.global_vocab.tokenize(text)) for text in texts]
 
-    async def _stored_token_sets(self, *conditions: FieldCondition) -> list[tuple[str, set[str]]]:
-        """``(note_id, tokens)`` for each stored canonical note or chunk point that matches.
+    async def _stored_texts(
+        self, *conditions: FieldCondition
+    ) -> AsyncIterator[tuple[str, str, list[int] | None]]:
+        """``(note_id, text, sparse indices)`` of each stored canonical point that matches.
 
-        A point whose payload predates retained embedding text still counts as
-        a document, just one without tokens.
+        The text is empty for a point whose payload predates retained embedding
+        text. It still counts as a document.
         """
-        payloads = await self.storage.scroll_points(
+        async for record in self.storage.scroll_records(
             self.collection_name,
-            filter_conditions=[
-                *conditions,
-                FieldCondition(key="type", match=MatchAny(any=["note", "chunk"])),
-            ],
-            # note_id keeps the projection non-empty for a point without text;
-            # scroll_points drops points whose payload comes back empty.
+            [*conditions, _NOTE_POINTS],
             payload_fields=[
                 "note_id",
                 "embedding_text",
@@ -443,10 +483,9 @@ class NoteIndexer:
                 "content",
                 FRAGMENT_KEY,
             ],
-            max_results=0,
-        )
-        token_sets: list[tuple[str, set[str]]] = []
-        for payload in payloads:
+            with_vectors=["sparse"],
+        ):
+            payload = record.payload or {}
             if is_derived_fragment(payload):
                 continue
             try:
@@ -455,9 +494,33 @@ class NoteIndexer:
                 text = None
             if text is None:
                 text = payload.get("content")
-            tokens = set(self.global_vocab.tokenize(text)) if isinstance(text, str) else set()
-            token_sets.append((payload["note_id"], tokens))
-        return token_sets
+            yield payload["note_id"], text if isinstance(text, str) else "", sparse_indices(record)
+
+    async def _stored_token_sets(self, *conditions: FieldCondition) -> list[tuple[str, set[str]]]:
+        """``(note_id, tokens)`` for each stored canonical note or chunk point that matches."""
+        return [
+            (note_id, self.global_vocab.registered_tokens(text, indices))
+            async for note_id, text, indices in self._stored_texts(*conditions)
+        ]
+
+    async def _stored_documents(self) -> tuple[dict[str, list[set[str]]], set[str]]:
+        """The token sets of every stored note, and the notes with an unusable keyword vector.
+
+        Such a vector is missing or refers to a vocabulary that no longer
+        exists, so keyword search cannot find the note.
+        """
+        documents: dict[str, list[set[str]]] = {}
+        unusable: set[str] = set()
+        async for note_id, text, indices in self._stored_texts():
+            tokens = self.global_vocab.vector_tokens(text, indices)
+            if tokens is None:
+                tokens = set(self.global_vocab.tokenize(text))
+                if tokens:
+                    unusable.add(note_id)
+            documents.setdefault(note_id, []).append(tokens)
+        for note_id in unusable:
+            del documents[note_id]
+        return documents, unusable
 
     async def _indexed_token_sets(self, note_id: UUID) -> list[set[str]]:
         """Token sets currently registered for a note, one per stored canonical point.
@@ -599,12 +662,16 @@ class NoteIndexer:
         if removed:
             self._update_vocabulary(added, removed, len(added) - len(removed))
 
-    async def index_note(self, note_id: UUID) -> None:
-        """Index one note into a compatible generation."""
-        async with self.collection_operation():
-            await self._index_one_note(note_id)
+    async def index_note(self, note_id: UUID, *, retry_timeout: float | None = None) -> None:
+        """Index one note into a compatible generation.
 
-    async def _index_one_note(self, note_id: UUID) -> None:
+        ``retry_timeout`` bounds how long an embedding request is retried, which
+        holds the collection lock. The default is meant for bulk indexing.
+        """
+        async with self.collection_operation():
+            await self._index_one_note(note_id, retry_timeout=retry_timeout)
+
+    async def _index_one_note(self, note_id: UUID, *, retry_timeout: float | None = None) -> None:
         """
         Index a single note using upsert-then-delete-orphans pattern.
 
@@ -620,6 +687,7 @@ class NoteIndexer:
 
         Args:
             note_id: Note UUID to index
+            retry_timeout: See index_note()
         """
         await self._ensure_global_vocab()
         await self.ensure_collection()
@@ -637,7 +705,7 @@ class NoteIndexer:
         try:
             # Index with category from path - returns new chunk count
             # Note: _index_note uses upsert, so existing chunks with same IDs are replaced
-            new_chunk_count = await self._index_note(parsed, category)
+            new_chunk_count = await self._index_note(parsed, category, retry_timeout=retry_timeout)
 
             # Delete orphaned chunks (old chunks beyond new chunk count)
             # This is safe because new chunks are already upserted
@@ -680,8 +748,18 @@ class NoteIndexer:
         if stored:
             self._update_vocabulary([], stored, -len(stored))
 
-    async def _index_note(self, parsed: ParsedNote, category: str | None) -> int:
+    async def _index_note(
+        self,
+        parsed: ParsedNote,
+        category: str | None,
+        *,
+        replace: bool = False,
+        retry_timeout: float | None = None,
+    ) -> int:
         """Index a single parsed note with category from path.
+
+        Everything is embedded before the first write. ``replace`` then deletes
+        all points of the note first, so a failed embedding never costs any.
 
         Returns:
             Number of chunks indexed (for orphan cleanup)
@@ -698,7 +776,9 @@ class NoteIndexer:
         # Add file-level summary
         summary = generate_note_summary(parsed)
         # Get embeddings
-        embeddings = await self.embedder.embed_all(texts, role="document")
+        embeddings = await self.embedder.embed_all(
+            texts, role="document", retry_timeout=retry_timeout
+        )
 
         # Prepare points
         points = []
@@ -710,6 +790,7 @@ class NoteIndexer:
             text=summary,
             sparse=self.global_vocab.vectorize_document(summary),
             vectorize=self.global_vocab.vectorize_document,
+            retry_timeout=retry_timeout,
             payload={
                 "type": "note",
                 "note_id": str(parsed.id),
@@ -755,6 +836,8 @@ class NoteIndexer:
             points.append(chunk_point)
 
         # Upsert
+        if replace:
+            await self._delete_note_points(parsed.id)
         await upsert_fragment_group(self.storage, self.collection_name, file_points)
         for point in points:
             await upsert_fragment_group(self.storage, self.collection_name, [point])
@@ -809,6 +892,7 @@ class NoteIndexer:
             self.collection_name,
             field="note_id",
             value=str(note_id),
+            conditions=[_NOTE_POINTS],
         )
 
     async def _delete_orphan_chunks(self, note_id: UUID, new_chunk_count: int) -> None:
@@ -830,7 +914,7 @@ class NoteIndexer:
         """IDs of the notes with canonical note or chunk points in the bound generation."""
         payloads = await self.storage.scroll_points(
             self.collection_name,
-            filter_conditions=[FieldCondition(key="type", match=MatchAny(any=["note", "chunk"]))],
+            filter_conditions=[_NOTE_POINTS],
             payload_fields=["note_id", FRAGMENT_KEY],
             max_results=0,
         )
@@ -951,7 +1035,7 @@ class NoteIndexer:
             self.collection_name,
             filter_conditions=[
                 FieldCondition(key="note_id", match=MatchAny(any=sorted(note_ids))),
-                FieldCondition(key="type", match=MatchAny(any=["note", "chunk"])),
+                _NOTE_POINTS,
             ],
             payload_fields=["note_id", NOTES_ROOT_KEY, FRAGMENT_KEY],
             max_results=0,
@@ -988,7 +1072,7 @@ class NoteIndexer:
                 points=Filter(
                     must=[
                         FieldCondition(key="note_id", match=MatchAny(any=sorted(note_ids))),
-                        FieldCondition(key="type", match=MatchAny(any=["note", "chunk"])),
+                        _NOTE_POINTS,
                         IsEmptyCondition(is_empty=PayloadField(key=NOTES_ROOT_KEY)),
                     ]
                 ),

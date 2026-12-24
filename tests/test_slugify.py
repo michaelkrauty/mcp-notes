@@ -2,8 +2,6 @@
 
 from uuid import UUID, uuid4
 
-import pytest
-
 from mcp_notes.storage.slugify import (
     DEFAULT_SLUG_MAX_LENGTH,
     build_filename,

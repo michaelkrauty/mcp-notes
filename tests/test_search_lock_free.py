@@ -26,7 +26,6 @@ import pytest
 from vector_core import EmbeddingClient
 from vector_core.settings import settings as vector_settings
 from vector_core.storage.embedding_migration import (
-    EmbeddingMigrationError,
     current_embedding_binding,
 )
 
@@ -34,7 +33,8 @@ import mcp_notes.indexing.indexer as indexer_module
 import mcp_notes.indexing.migration as migration_module
 from mcp_notes.indexing.indexer import NoteIndexer
 from mcp_notes.indexing.migration import ensure_notes_collection
-from mcp_notes.server import create_note, get_indexer, get_search, get_store, search_notes
+from mcp_notes.singletons import get_indexer, get_search, get_store
+from tests.tool_calls import create_note, search_notes
 
 DEADLOCK_GUARD = 30.0
 
@@ -123,7 +123,7 @@ async def bound_note(log):
     created = await create_note(title="Lantern", content="The lighthouse lantern burns kerosene.")
     engine = await get_search()
     results = await search_notes(query="lighthouse")
-    assert {r["note"]["id"] for r in results} == {created["id"]}
+    assert {r["id"] for r in results} == {created["id"]}
     assert binds_by(log, engine.embedder)
     assert engine.embedder.resolved_identity() is not None
     bound = await current_embedding_binding(engine.storage, engine.collection_name, engine.embedder)
@@ -139,8 +139,7 @@ async def test_bound_search_does_not_wait_for_a_mutation_in_progress(log):
         results = await asyncio.wait_for(search_notes(query="lighthouse"), DEADLOCK_GUARD)
         assert not mutation.done()
 
-    assert {r["note"]["id"] for r in results} == {note.id}
-    assert not any(r["degraded"] for r in results)
+    assert {r["id"] for r in results} == {note.id}
     assert not binds_by(log, note.engine.embedder)
 
 
@@ -201,7 +200,7 @@ async def test_first_search_in_a_process_waits_for_the_lock_then_succeeds(log, m
         assert not mutation.done()
 
     results = await asyncio.wait_for(search, DEADLOCK_GUARD)
-    assert {r["note"]["id"] for r in results} == {created["id"]}
+    assert {r["id"] for r in results} == {created["id"]}
     # The engine bound only once the parked mutation had released the lock.
     assert binds_by(log, engine.embedder) == [log.index("released") + 1]
 
@@ -213,8 +212,9 @@ async def test_search_after_a_replacement_with_another_identity_fails_closed(log
     log.clear()
 
     for _ in range(2):
-        with pytest.raises(EmbeddingMigrationError, match="superseded"):
-            await search_notes(query="lighthouse")
+        result = await search_notes(query="lighthouse")
+        assert result["error_code"] == "migration_failed"
+        assert "superseded" in result["message"]
     # Both fell back to the locked path, which refused the replacement.
     assert len(binds_by(log, note.engine.embedder)) == 2
 
@@ -240,7 +240,7 @@ async def test_search_after_a_same_identity_replacement_rebinds_under_the_lock(
     log.clear()
 
     results = await search_notes(query="lighthouse")
-    assert {r["note"]["id"] for r in results} == {note.id}
+    assert {r["id"] for r in results} == {note.id}
     assert len(binds_by(log, note.engine.embedder)) == 1
     rebound = await current_embedding_binding(
         note.engine.storage, note.engine.collection_name, note.engine.embedder
@@ -253,5 +253,5 @@ async def test_search_after_a_same_identity_replacement_rebinds_under_the_lock(
     async with mutation_in_progress(log) as mutation:
         results = await asyncio.wait_for(search_notes(query="lighthouse"), DEADLOCK_GUARD)
         assert not mutation.done()
-    assert {r["note"]["id"] for r in results} == {note.id}
+    assert {r["id"] for r in results} == {note.id}
     assert not binds_by(log, note.engine.embedder)

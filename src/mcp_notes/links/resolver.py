@@ -4,46 +4,16 @@ import logging
 from uuid import UUID
 
 from mcp_notes.models import BrokenLink, NoteLinks, NoteSummary
-from mcp_notes.settings import settings
 from mcp_notes.storage.filesystem import (
     NoteNotFoundError,
     NoteStore,
     NoteTooLargeError,
     PathTraversalError,
+    summarize,
 )
 from mcp_notes.storage.parser import ParsedNote, extract_inline_links, parse_note
 
 logger = logging.getLogger(__name__)
-
-
-def _parsed_to_summary(parsed: ParsedNote, category: str | None) -> NoteSummary:
-    """Convert ParsedNote to NoteSummary without re-reading file.
-
-    This avoids the N+1 query problem where we already have parsed data
-    but would otherwise call get_summary() which re-reads the file.
-
-    Args:
-        parsed: ParsedNote object
-        category: Category derived from path (not frontmatter)
-    """
-    excerpt = parsed.body[:settings.excerpt_length]
-    if len(parsed.body) > settings.excerpt_length:
-        # Try to break at word boundary
-        last_space = excerpt.rfind(" ")
-        if last_space > settings.excerpt_length * 0.7:
-            excerpt = excerpt[:last_space] + "..."
-        else:
-            excerpt += "..."
-
-    return NoteSummary(
-        id=parsed.id,
-        title=parsed.title,
-        tags=parsed.tags,
-        category=category,  # From path, not frontmatter
-        created=parsed.created,
-        modified=parsed.modified,
-        excerpt=excerpt,
-    )
 
 
 class LinkResolver:
@@ -141,14 +111,14 @@ class LinkResolver:
             # Check frontmatter links first
             if note_id in parsed.links:
                 # Use already-parsed data instead of re-reading file
-                backlinks.append(_parsed_to_summary(parsed, category))
+                backlinks.append(summarize(parsed, category))
                 continue
 
             # Check inline links
             inline = extract_inline_links(parsed.body)
             if note_id in inline:
                 # Use already-parsed data instead of re-reading file
-                backlinks.append(_parsed_to_summary(parsed, category))
+                backlinks.append(summarize(parsed, category))
 
         return backlinks
 
@@ -204,43 +174,9 @@ class LinkResolver:
 
         # Find notes not in linked_to set using already-parsed data
         orphans = [
-            _parsed_to_summary(parsed, category)
+            summarize(parsed, category)
             for parsed, category in all_parsed
             if parsed.id not in linked_to
         ]
 
         return orphans
-
-    def update_note_links(self, note_id: UUID) -> list[UUID]:
-        """
-        Update a note's frontmatter links based on [[uuid]] syntax in content.
-
-        This is called after note updates to keep frontmatter in sync.
-
-        Args:
-            note_id: Note UUID
-
-        Returns:
-            List of link UUIDs found
-        """
-        try:
-            note = self.note_store.read(note_id)
-        except NoteNotFoundError:
-            return []
-
-        parsed = parse_note(note.content)
-        inline_links = extract_inline_links(parsed.body)
-
-        return inline_links
-
-    def validate_link(self, target_id: UUID) -> bool:
-        """
-        Check if a link target exists.
-
-        Args:
-            target_id: Target note UUID
-
-        Returns:
-            True if target exists
-        """
-        return self.note_store.exists(target_id)

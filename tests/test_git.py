@@ -82,7 +82,7 @@ class TestGitManagerInitRepo:
         monkeypatch.setattr(settings, "git_user_email", "test@test.com")
 
         manager = GitManager(notes_dir=tmp_path)
-        manager.repo  # Trigger init
+        _ = manager.repo  # Trigger init
 
         gitignore = tmp_path / ".gitignore"
         assert gitignore.exists()
@@ -127,7 +127,7 @@ class TestGitManagerCommitCreate:
         monkeypatch.setattr(settings, "git_user_email", "test@test.com")
 
         manager = GitManager(notes_dir=tmp_path)
-        manager.repo  # Init repo
+        _ = manager.repo  # Init repo
 
         # Create note file
         note_id = uuid4()
@@ -166,7 +166,7 @@ class TestGitManagerCommitUpdate:
         monkeypatch.setattr(settings, "git_user_email", "test@test.com")
 
         manager = GitManager(notes_dir=tmp_path)
-        manager.repo
+        _ = manager.repo
 
         # Create and commit initial note
         note_id = uuid4()
@@ -206,7 +206,7 @@ class TestGitManagerCommitDelete:
         monkeypatch.setattr(settings, "git_user_email", "test@test.com")
 
         manager = GitManager(notes_dir=tmp_path)
-        manager.repo
+        _ = manager.repo
 
         # Create and commit note
         note_id = uuid4()
@@ -246,7 +246,7 @@ class TestGitManagerGetHistory:
         monkeypatch.setattr(settings, "git_user_email", "test@test.com")
 
         manager = GitManager(notes_dir=tmp_path)
-        manager.repo
+        _ = manager.repo
 
         # Create and modify note
         note_id = uuid4()
@@ -273,7 +273,7 @@ class TestGitManagerGetHistory:
         monkeypatch.setattr(settings, "git_user_email", "test@test.com")
 
         manager = GitManager(notes_dir=tmp_path)
-        manager.repo
+        _ = manager.repo
 
         note_id = uuid4()
         notes_dir = tmp_path / "notes"
@@ -298,7 +298,7 @@ class TestGitManagerGetHistory:
         monkeypatch.setattr(settings, "git_user_email", "test@test.com")
 
         manager = GitManager(notes_dir=tmp_path)
-        manager.repo
+        _ = manager.repo
 
         note_id = uuid4()
         notes_dir = tmp_path / "notes"
@@ -339,7 +339,7 @@ class TestGitManagerGetVersionContent:
         monkeypatch.setattr(settings, "git_user_email", "test@test.com")
 
         manager = GitManager(notes_dir=tmp_path)
-        manager.repo
+        _ = manager.repo
 
         note_id = uuid4()
         notes_dir = tmp_path / "notes"
@@ -386,7 +386,7 @@ class TestGitManagerGetVersionContent:
         monkeypatch.setattr(settings, "git_user_email", "test@test.com")
 
         manager = GitManager(notes_dir=tmp_path)
-        manager.repo
+        _ = manager.repo
 
         result = manager.get_version_content(uuid4(), "invalid_sha")
 
@@ -414,7 +414,7 @@ class TestGitManagerRestoreVersion:
         monkeypatch.setattr(settings, "git_user_email", "test@test.com")
 
         manager = GitManager(notes_dir=tmp_path)
-        manager.repo
+        _ = manager.repo
 
         note_id = uuid4()
         notes_dir = tmp_path / "notes"
@@ -447,7 +447,7 @@ class TestGitManagerRestoreVersion:
         monkeypatch.setattr(settings, "git_user_email", "test@test.com")
 
         manager = GitManager(notes_dir=tmp_path)
-        manager.repo
+        _ = manager.repo
 
         result = manager.restore_version(uuid4(), "invalid", "Title")
 
@@ -488,7 +488,7 @@ class TestGitManagerErrorHandling:
         monkeypatch.setattr(settings, "git_user_email", "test@test.com")
 
         manager = GitManager(notes_dir=tmp_path)
-        manager.repo
+        _ = manager.repo
 
         # Test with an invalid SHA that will cause BadName exception
         result = manager.get_version_content(uuid4(), "invalid_sha_abc123")
@@ -503,7 +503,7 @@ class TestGitManagerErrorHandling:
         monkeypatch.setattr(settings, "git_user_email", "test@test.com")
 
         manager = GitManager(notes_dir=tmp_path)
-        manager.repo
+        _ = manager.repo
 
         note_id = uuid4()
         notes_dir = tmp_path / "notes"
@@ -529,7 +529,7 @@ class TestGitManagerBytesMessage:
         monkeypatch.setattr(settings, "git_user_email", "test@test.com")
 
         manager = GitManager(notes_dir=tmp_path)
-        manager.repo
+        _ = manager.repo
 
         note_id = uuid4()
         notes_dir = tmp_path / "notes"
@@ -544,7 +544,7 @@ class TestGitManagerBytesMessage:
 
 
 class TestGitCommitErrorHandling:
-    """Tests for GitCommandError handling in commit operations (lines 102-104, 129-131, 156-158, 263-265)."""
+    """Tests for GitCommandError handling in commit operations."""
 
     def test_commit_create_git_error(self, tmp_path, monkeypatch):
         """commit_create returns None when GitCommandError occurs (lines 102-104)."""
@@ -558,7 +558,7 @@ class TestGitCommitErrorHandling:
         monkeypatch.setattr(settings, "git_user_email", "test@test.com")
 
         manager = GitManager(notes_dir=tmp_path)
-        manager.repo  # Initialize repo
+        _ = manager.repo  # Initialize repo
 
         note_id = uuid4()
         notes_dir = tmp_path / "notes"
@@ -566,7 +566,8 @@ class TestGitCommitErrorHandling:
         (notes_dir / f"{note_id}.md").write_text("content")
 
         # Use patch to mock IndexFile.commit
-        with patch.object(IndexFile, 'commit', side_effect=GitCommandError("git commit", 1, "error")):
+        error = GitCommandError("git commit", 1, "error")
+        with patch.object(IndexFile, "commit", side_effect=error):
             result = manager.commit_create(note_id, "Test Note")
 
         assert result is None
@@ -583,7 +584,7 @@ class TestGitCommitErrorHandling:
         monkeypatch.setattr(settings, "git_user_email", "test@test.com")
 
         manager = GitManager(notes_dir=tmp_path)
-        manager.repo  # Initialize repo
+        _ = manager.repo  # Initialize repo
 
         note_id = uuid4()
         notes_dir = tmp_path / "notes"
@@ -597,7 +598,8 @@ class TestGitCommitErrorHandling:
         (notes_dir / f"{note_id}.md").write_text("updated content")
 
         # Now mock to fail on update
-        with patch.object(IndexFile, 'commit', side_effect=GitCommandError("git commit", 1, "error")):
+        error = GitCommandError("git commit", 1, "error")
+        with patch.object(IndexFile, "commit", side_effect=error):
             result = manager.commit_update(note_id, "Test Note")
 
         assert result is None
@@ -614,7 +616,7 @@ class TestGitCommitErrorHandling:
         monkeypatch.setattr(settings, "git_user_email", "test@test.com")
 
         manager = GitManager(notes_dir=tmp_path)
-        manager.repo  # Initialize repo
+        _ = manager.repo  # Initialize repo
 
         note_id = uuid4()
         notes_dir = tmp_path / "notes"
@@ -629,7 +631,8 @@ class TestGitCommitErrorHandling:
         note_path.unlink()
 
         # Mock to fail on delete commit
-        with patch.object(IndexFile, 'commit', side_effect=GitCommandError("git commit", 1, "error")):
+        error = GitCommandError("git commit", 1, "error")
+        with patch.object(IndexFile, "commit", side_effect=error):
             result = manager.commit_delete(note_id, "Test Note")
 
         assert result is None
@@ -646,7 +649,7 @@ class TestGitCommitErrorHandling:
         monkeypatch.setattr(settings, "git_user_email", "test@test.com")
 
         manager = GitManager(notes_dir=tmp_path)
-        manager.repo  # Initialize repo
+        _ = manager.repo  # Initialize repo
 
         note_id = uuid4()
         notes_dir = tmp_path / "notes"
@@ -662,7 +665,8 @@ class TestGitCommitErrorHandling:
         manager.commit_update(note_id, "Test Note")
 
         # Mock to fail on restore commit
-        with patch.object(IndexFile, 'commit', side_effect=GitCommandError("git commit", 1, "error")):
+        error = GitCommandError("git commit", 1, "error")
+        with patch.object(IndexFile, "commit", side_effect=error):
             result = manager.restore_version(note_id, original_sha, "Test Note")
 
         assert result is None
@@ -707,7 +711,7 @@ class TestRestoreRepoNone:
         monkeypatch.setattr(settings, "git_user_email", "test@test.com")
 
         manager = GitManager(notes_dir=tmp_path)
-        manager.repo  # Initialize repo
+        _ = manager.repo  # Initialize repo
 
         # Create the notes directory
         notes_dir = tmp_path / "notes"

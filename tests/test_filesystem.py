@@ -474,6 +474,66 @@ class TestNoteStoreIterAll:
         assert len(parsed_notes) == 2
 
 
+class TestFilesFromElsewhere:
+    """Notes that the store did not write itself, as from a git pull."""
+
+    @pytest.fixture
+    def store(self, tmp_path):
+        store = NoteStore(tmp_path)
+        store.create("Own", "So that the UUID index is not empty")
+        return store
+
+    def put(self, store, name, note_id):
+        path = store.notes_dir / name.format(note_id)
+        path.write_text(
+            f"---\nid: {note_id}\ntitle: Pulled\ncreated: 2024-01-01T00:00:00Z\n"
+            "modified: 2024-01-01T00:00:00Z\n---\n\nBody\n"
+        )
+        return path
+
+    @pytest.mark.parametrize("name", ["pulled-{}.md", "plain.md"])
+    def test_listed_note_can_be_read(self, store, name):
+        note_id = uuid4()
+        path = self.put(store, name, note_id)
+
+        assert "Pulled" in [note.title for note in store.list_all()]
+
+        assert store.read(note_id).path == path
+        assert store.locate(note_id) == path
+        # Another process does not have to list the notes again.
+        assert NoteStore(store.base_dir).read(note_id).title == "Pulled"
+
+    @pytest.mark.parametrize("name", ["pulled-{}.md", "plain.md"])
+    def test_path_of_an_unlisted_note_is_enough(self, store, name):
+        note_id = uuid4()
+        path = self.put(store, name, note_id)
+
+        assert store.id_at(path) == note_id
+        assert store.read(note_id).path == path
+
+    def test_moved_file_without_uuid_in_its_name_is_found(self, store):
+        note_id = uuid4()
+        path = self.put(store, "plain.md", note_id)
+        store.list_all()
+        moved = path.rename(path.with_name("renamed.md"))
+
+        store.list_all()
+
+        assert store.read(note_id).path == moved
+
+    def test_copy_does_not_stand_for_the_original(self, store):
+        """Deleting the copy by its path would delete the original."""
+        note_id = uuid4()
+        path = self.put(store, "pulled-{}.md", note_id)
+        assert store.id_at(path) == note_id
+        copy = self.put(store, "copy.md", note_id)
+
+        assert store.id_at(copy) is None
+
+        store.list_all()
+        assert store.read(note_id).path == path
+
+
 class TestNoteStoreGetSummary:
     """Tests for getting single note summary."""
 
@@ -753,7 +813,7 @@ Secret content""")
         store.ensure_directories()
 
         # Create a real note first
-        note = store.create(title="Valid Note", content="Valid content")
+        store.create(title="Valid Note", content="Valid content")
 
         # Create a broken symlink (target doesn't exist)
         notes_dir = tmp_path / "notes"
@@ -825,8 +885,9 @@ Content""")
 
     def test_note_read_rejects_symlink(self, tmp_path):
         """Reading a note by ID rejects symlinks with PathTraversalError."""
-        from mcp_notes.storage.filesystem import PathTraversalError
         from uuid import UUID
+
+        from mcp_notes.storage.filesystem import PathTraversalError
 
         store = NoteStore(notes_dir=tmp_path)
         store.ensure_directories()

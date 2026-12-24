@@ -1,33 +1,29 @@
 """Singleton instances and getters for mcp-notes.
 
-Provides thread-safe lazy initialization for all shared resources.
+Provides thread-safe lazy initialization for all shared resources. Each getter
+imports what it builds, so a command that needs no vector backend loads none.
 """
+
+# ruff: noqa: PLC0415
+
+from __future__ import annotations
 
 import atexit
 from contextlib import ExitStack
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from vector_core import (
-    AsyncSingleton,
-    SyncSingleton,
-    sync_cleanup_wrapper,
-)
-from vector_core.glossary import (
-    GlossaryIndexer,
-    GlossaryStore,
-)
+from vector_core import AsyncSingleton, SyncSingleton, sync_cleanup_wrapper
 
-from mcp_notes.facts import (
-    FactIndexer,
-    FactStore,
-    SourceIntegrityManager,
-)
-from mcp_notes.indexing.indexer import NoteIndexer
-from mcp_notes.links.resolver import LinkResolver
-from mcp_notes.search.engine import NoteSearchEngine
-from mcp_notes.services import NoteService
-from mcp_notes.storage.filesystem import NoteStore
-from mcp_notes.storage.git import GitManager
+if TYPE_CHECKING:
+    from vector_core.glossary import GlossaryIndexer, GlossaryStore
+
+    from mcp_notes.facts import FactIndexer, FactStore, SourceIntegrityManager
+    from mcp_notes.indexing.indexer import NoteIndexer
+    from mcp_notes.links.resolver import LinkResolver
+    from mcp_notes.search.engine import NoteSearchEngine
+    from mcp_notes.services.note_service import NoteService
+    from mcp_notes.storage.filesystem import NoteStore
+    from mcp_notes.storage.git import GitManager
 
 # ============= Sync Singletons =============
 # Provides thread-safe initialization with reentrant lock
@@ -55,6 +51,7 @@ _note_service: AsyncSingleton[NoteService] = AsyncSingleton("note_service")
 
 def get_store() -> NoteStore:
     """Get or create NoteStore instance (thread-safe via SyncSingleton)."""
+    from mcp_notes.storage.filesystem import NoteStore
 
     def _create_store() -> NoteStore:
         store = NoteStore()
@@ -66,26 +63,36 @@ def get_store() -> NoteStore:
 
 def get_git() -> GitManager:
     """Get or create GitManager instance (thread-safe via SyncSingleton)."""
+    from mcp_notes.storage.git import GitManager
+
     return _git_manager.get(GitManager)
 
 
 def get_links() -> LinkResolver:
     """Get or create LinkResolver instance (thread-safe via SyncSingleton)."""
+    from mcp_notes.links.resolver import LinkResolver
+
     return _link_resolver.get(lambda: LinkResolver(note_store=get_store()))
 
 
 def get_glossary_store() -> GlossaryStore:
     """Get or create GlossaryStore instance (thread-safe via SyncSingleton)."""
+    from vector_core.glossary import GlossaryStore
+
     return _glossary_store.get(GlossaryStore)
 
 
 def get_fact_store() -> FactStore:
     """Get or create FactStore instance (thread-safe via SyncSingleton)."""
+    from mcp_notes.facts import FactStore
+
     return _fact_store.get(FactStore)
 
 
 def get_integrity_manager() -> SourceIntegrityManager:
     """Get or create SourceIntegrityManager instance (thread-safe via SyncSingleton)."""
+    from mcp_notes.facts import SourceIntegrityManager
+
     return _integrity_manager.get(lambda: SourceIntegrityManager(fact_store=get_fact_store()))
 
 
@@ -96,6 +103,8 @@ async def get_indexer() -> NoteIndexer:
     """Get or create NoteIndexer instance (async-safe via AsyncSingleton)."""
 
     async def _create_indexer() -> NoteIndexer:
+        from mcp_notes.indexing.indexer import NoteIndexer
+
         indexer = NoteIndexer(note_store=get_store())
         await indexer._ensure_global_vocab()
         return indexer
@@ -107,6 +116,8 @@ async def get_search() -> NoteSearchEngine:
     """Get or create NoteSearchEngine instance (async-safe via AsyncSingleton)."""
 
     async def _create_search_engine() -> NoteSearchEngine:
+        from mcp_notes.search.engine import NoteSearchEngine
+
         engine = NoteSearchEngine(note_store=get_store())
         await engine._ensure_global_vocab()
         return engine
@@ -118,6 +129,8 @@ async def get_glossary_indexer() -> GlossaryIndexer:
     """Get or create GlossaryIndexer instance (async-safe via AsyncSingleton)."""
 
     async def _create_glossary_indexer() -> GlossaryIndexer:
+        from vector_core.glossary import GlossaryIndexer
+
         # Get indexer for shared resources
         indexer = await get_indexer()
         return GlossaryIndexer(
@@ -135,6 +148,8 @@ async def get_fact_indexer() -> FactIndexer:
     """Get or create FactIndexer instance (async-safe via AsyncSingleton)."""
 
     async def _create_fact_indexer() -> FactIndexer:
+        from mcp_notes.facts import FactIndexer
+
         # Get indexer for shared resources
         indexer = await get_indexer()
         return FactIndexer(
@@ -152,6 +167,8 @@ async def get_note_service() -> NoteService:
     """Get or create NoteService instance (async-safe via AsyncSingleton)."""
 
     async def _create_note_service() -> NoteService:
+        from mcp_notes.services.note_service import NoteService
+
         return NoteService(
             store=get_store(),
             git=get_git(),

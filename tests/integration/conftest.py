@@ -81,14 +81,18 @@ def integration_notes_dir(tmp_path, monkeypatch):
 @pytest.fixture
 async def indexed_notes(integration_notes_dir):
     """Create and index several notes for search testing."""
-    from mcp_notes.server import create_note, get_indexer
+    from mcp_notes.singletons import get_indexer
+    from tests.tool_calls import create_note
 
     # Create notes with various content
     notes = []
 
     note1 = await create_note(
         title="Python Programming Guide",
-        content="Python is a versatile programming language. It supports object-oriented, procedural, and functional paradigms.",
+        content=(
+            "Python is a versatile programming language. It supports object-oriented, "
+            "procedural, and functional paradigms."
+        ),
         tags=["python", "programming"],
         category="tutorials/programming",
     )
@@ -96,7 +100,10 @@ async def indexed_notes(integration_notes_dir):
 
     note2 = await create_note(
         title="JavaScript Basics",
-        content="JavaScript is the language of the web. It runs in browsers and on servers with Node.js.",
+        content=(
+            "JavaScript is the language of the web. It runs in browsers and on servers "
+            "with Node.js."
+        ),
         tags=["javascript", "web"],
         category="tutorials/web",
     )
@@ -104,7 +111,10 @@ async def indexed_notes(integration_notes_dir):
 
     note3 = await create_note(
         title="Database Design Patterns",
-        content="Database normalization is crucial for data integrity. Learn about 1NF, 2NF, 3NF and BCNF.",
+        content=(
+            "Database normalization is crucial for data integrity. Learn about 1NF, 2NF, "
+            "3NF and BCNF."
+        ),
         tags=["database", "patterns"],
         category="tutorials/database",
     )
@@ -112,7 +122,10 @@ async def indexed_notes(integration_notes_dir):
 
     note4 = await create_note(
         title="Python Web Frameworks",
-        content="Flask and Django are popular Python web frameworks. FastAPI is gaining popularity for APIs.",
+        content=(
+            "Flask and Django are popular Python web frameworks. FastAPI is gaining "
+            "popularity for APIs."
+        ),
         tags=["python", "web", "frameworks"],
         category="tutorials/programming",
     )
@@ -120,7 +133,9 @@ async def indexed_notes(integration_notes_dir):
 
     note5 = await create_note(
         title="Meeting Notes: Q4 Planning",
-        content="Discussed roadmap for Q4. Key priorities: improve search, add collaboration features.",
+        content=(
+            "Discussed roadmap for Q4. Key priorities: improve search, add collaboration features."
+        ),
         tags=["meetings", "planning"],
         category="work/meetings",
     )

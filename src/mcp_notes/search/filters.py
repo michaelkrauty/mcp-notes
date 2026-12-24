@@ -3,11 +3,13 @@
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-
-from qdrant_client.models import FieldCondition, MatchValue
+from typing import TYPE_CHECKING
 
 from mcp_notes.constants import normalize_tag
 from mcp_notes.storage.slugify import slugify_category_path
+
+if TYPE_CHECKING:
+    from qdrant_client.models import Condition
 
 
 @dataclass
@@ -27,6 +29,7 @@ class SearchFilters:
     # Date filters
     after: datetime | None = None
     before: datetime | None = None
+    invalid_dates: list[str] = field(default_factory=list)  # Such as "after:2024-02-30"
 
     # Title filter
     title_contains: str | None = None
@@ -63,8 +66,8 @@ class SearchFilters:
 TAG_PATTERN = re.compile(r"(?<!-)tag:(\S+)")
 EXCLUDE_TAG_PATTERN = re.compile(r"-tag:(\S+)")
 CATEGORY_PATTERN = re.compile(r"category:(\S+)")
-AFTER_PATTERN = re.compile(r"after:(\d{4}-\d{2}-\d{2})")
-BEFORE_PATTERN = re.compile(r"before:(\d{4}-\d{2}-\d{2})")
+# Up to the next space, so that a wrong date is reported instead of searched for
+DATE_PATTERN = re.compile(r"(?<!\w)(after|before):(\S*)")
 TITLE_PATTERN = re.compile(r"title:(\S+)")
 
 
@@ -111,25 +114,19 @@ def parse_search_query(query: str) -> SearchFilters:
         filters.set_category(cat_match.group(1))
     query = CATEGORY_PATTERN.sub("", query)
 
-    # Extract after date
-    if after_match := AFTER_PATTERN.search(query):
+    # Extract after and before dates. A note has to match all of them
+    for match in DATE_PATTERN.finditer(query):
+        name, value = match.groups()
         try:
-            filters.after = datetime.strptime(
-                after_match.group(1), "%Y-%m-%d"
-            ).replace(tzinfo=UTC)
+            date = datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=UTC)
         except ValueError:
-            pass
-    query = AFTER_PATTERN.sub("", query)
-
-    # Extract before date
-    if before_match := BEFORE_PATTERN.search(query):
-        try:
-            filters.before = datetime.strptime(
-                before_match.group(1), "%Y-%m-%d"
-            ).replace(tzinfo=UTC)
-        except ValueError:
-            pass
-    query = BEFORE_PATTERN.sub("", query)
+            filters.invalid_dates.append(match.group(0))
+            continue
+        if name == "after":
+            filters.after = max(date, filters.after or date)
+        else:
+            filters.before = min(date, filters.before or date)
+    query = DATE_PATTERN.sub("", query)
 
     # Extract title filter
     if title_match := TITLE_PATTERN.search(query):
@@ -142,83 +139,46 @@ def parse_search_query(query: str) -> SearchFilters:
     return filters
 
 
-def filters_to_qdrant(filters: SearchFilters) -> list:
+def filters_to_qdrant(filters: SearchFilters) -> "list[Condition]":
     """
     Convert SearchFilters to Qdrant filter conditions.
+
+    The title filter is missing, because Qdrant only matches parts of a text
+    in the same case.
 
     Args:
         filters: Parsed search filters
 
     Returns:
-        List of Qdrant FieldCondition objects
+        List of Qdrant conditions, all of which a point must meet
     """
-    conditions = []
+    from qdrant_client.models import (  # noqa: PLC0415
+        DatetimeRange,
+        FieldCondition,
+        Filter,
+        MatchAny,
+        MatchValue,
+    )
+
+    conditions: list[Condition] = []
 
     # Tag filters (must have all specified tags). Skip empty tags defensively:
     # a MatchValue("") matches no stored tag and would filter out every result.
     for tag in filters.tags:
         if not tag:
             continue
-        conditions.append(
-            FieldCondition(key="tags", match=MatchValue(value=tag))
-        )
+        conditions.append(FieldCondition(key="tags", match=MatchValue(value=tag)))
 
-    # Category filter (exact match — prefix matching is done in list_notes)
+    if filters.exclude_tags:
+        excluded = FieldCondition(key="tags", match=MatchAny(any=filters.exclude_tags))
+        conditions.append(Filter(must_not=[excluded]))
+
+    # Category filter (exact match; prefix matching is done in list_notes)
     if filters.category:
-        conditions.append(
-            FieldCondition(key="category", match=MatchValue(value=filters.category))
-        )
+        conditions.append(FieldCondition(key="category", match=MatchValue(value=filters.category)))
 
-    # Note: Date filters and exclude_tags need post-filtering
-    # Qdrant doesn't support all filter types natively
+    if filters.after or filters.before:
+        created = DatetimeRange(gte=filters.after, lt=filters.before)
+        conditions.append(FieldCondition(key="created", range=created))
 
     return conditions
-
-
-def apply_post_filters(
-    results: list,
-    filters: SearchFilters,
-) -> list:
-    """
-    Apply filters that can't be done in Qdrant.
-
-    Args:
-        results: Search results with payload
-        filters: Parsed filters
-
-    Returns:
-        Filtered results
-    """
-    filtered = []
-
-    for result in results:
-        payload = result.get("payload", {})
-
-        # Check excluded tags
-        if filters.exclude_tags:
-            note_tags = payload.get("tags", [])
-            if any(tag in note_tags for tag in filters.exclude_tags):
-                continue
-
-        # Check date filters
-        if filters.after or filters.before:
-            created_str = payload.get("created", "")
-            if created_str:
-                try:
-                    created = datetime.fromisoformat(created_str.replace("Z", "+00:00"))
-                    if filters.after and created < filters.after:
-                        continue
-                    if filters.before and created > filters.before:
-                        continue
-                except ValueError:
-                    pass
-
-        # Check title filter
-        if filters.title_contains:
-            title = payload.get("title", "")
-            if filters.title_contains.lower() not in title.lower():
-                continue
-
-        filtered.append(result)
-
-    return filtered

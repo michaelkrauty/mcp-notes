@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID
 
 import pytest
+from vector_core.errors import CircuitBreakerOpenError
 
 from mcp_notes.search.engine import NoteSearchEngine
 
@@ -630,33 +631,6 @@ class TestFilterOnlySearch:
         assert len(results) == 1
         assert results[0].note.title == "Good Note"
 
-    async def test_filter_only_post_filter_excludes(self, mock_engine):
-        """Filter-only search applies post-filters (line 260-261)."""
-        # Return payloads where one has excluded tag
-        mock_engine.storage.scroll_points.return_value = [
-            {
-                "note_id": "123e4567-e89b-12d3-a456-426614174000",
-                "title": "Draft Note",
-                "tags": ["draft"],  # Will be excluded
-                "content": "Draft content",
-                "created": "2024-01-01T00:00:00+00:00",
-            },
-            {
-                "note_id": "223e4567-e89b-12d3-a456-426614174001",
-                "title": "Published Note",
-                "tags": ["published"],
-                "content": "Published content",
-                "created": "2024-01-01T00:00:00+00:00",
-            },
-        ]
-
-        # Use -tag:draft to exclude drafts
-        results = await mock_engine.search("-tag:draft")
-
-        # Should only return published note
-        assert len(results) == 1
-        assert results[0].note.title == "Published Note"
-
 
 class TestFindSimilarEdgeCases:
     """Edge case tests for find_similar."""
@@ -839,39 +813,106 @@ class TestSearchEdgeCases:
         assert len(results) == 1
         assert results[0].note.title == "Good Note"
 
-    async def test_search_post_filter_excludes_tag(self, mock_engine):
-        """Search skips results that have excluded tags (line 190-191)."""
-        mock_client = mock_engine._mock_client
 
-        # Result with tag that will be excluded
-        excluded_point = MagicMock()
-        excluded_point.score = 0.95
-        excluded_point.payload = {
-            "note_id": "123e4567-e89b-12d3-a456-426614174000",
-            "title": "Excluded Note",
-            "tags": ["draft"],  # This tag will be excluded
-            "content": "Draft content",
-            "created": "2024-01-01T00:00:00+00:00",
-        }
+@pytest.mark.parametrize("type_filter", ["fact", "glossary", "note"])
+async def test_only_note_searches_have_filters(type_filter):
+    """Elsewhere, what looks like one is part of the text, and must not get lost."""
+    query = "tag:x or before:2024-01-01"
+    text, keys = ("or", ["tags", "created", "type"]) if type_filter == "note" else (query, ["type"])
+    client = AsyncMock()
+    client.query_points_groups.return_value = SimpleNamespace(groups=[])
+    client.scroll.return_value = ([], None)
+    storage = MagicMock(get_client=AsyncMock(return_value=client))
+    storage._get_client = storage.get_client
+    vocab = MagicMock(get_codebase_doc_count=lambda _: 1)
+    vocab.vectorize_query.return_value = MagicMock(indices=[1], values=[1.0])
+    embedder = MagicMock(embed_single_cached=AsyncMock(return_value=[1.0]))
+    engine = NoteSearchEngine(MagicMock(base_dir="/notes"), storage, embedder, vocab)
 
-        # Result without excluded tag
-        included_point = MagicMock()
-        included_point.score = 0.9
-        included_point.payload = {
-            "note_id": "223e4567-e89b-12d3-a456-426614174001",
-            "title": "Included Note",
-            "tags": ["published"],
-            "content": "Published content",
-            "created": "2024-01-01T00:00:00+00:00",
-        }
+    await engine.search(query, type_filter=type_filter)
 
-        mock_response = MagicMock()
-        mock_response.points = [excluded_point, included_point]
-        mock_client.query_points.return_value = mock_response
+    vocab.vectorize_query.assert_called_once_with(text)
+    embedder.embed_single_cached.assert_awaited_once_with(text, role="query")
+    conditions = client.query_points_groups.await_args.kwargs["query_filter"].must
+    assert [condition.key for condition in conditions] == keys
 
-        # Search with -tag:draft to exclude drafts
-        results = await mock_engine.search("test -tag:draft")
 
-        # Only the included note should be returned
-        assert len(results) == 1
-        assert results[0].note.title == "Included Note"
+class TestStableOrder:
+    """Qdrant returns points with equal scores in any order, which must not reach the caller."""
+
+    NOTES = [f"{i}23e4567-e89b-12d3-a456-426614174000" for i in range(1, 6)]
+
+    @pytest.fixture
+    def engine(self):
+        client = AsyncMock()
+        client.query_points = AsyncMock(return_value=SimpleNamespace(points=[]))
+        storage = MagicMock()
+        storage.get_client = AsyncMock(return_value=client)
+        storage._get_client = AsyncMock(return_value=client)
+        vocab = MagicMock(get_codebase_doc_count=lambda _: 1)
+        vocab.vectorize_query.return_value = MagicMock(indices=[1], values=[1.0])
+        embedder = MagicMock(embed_single_cached=AsyncMock(return_value=[1.0]))
+        engine = NoteSearchEngine(MagicMock(base_dir="/notes"), storage, embedder, vocab)
+        engine._mock_client = client
+        return engine
+
+    def hits(self, order, fragment=False):
+        """Hits for these notes, which all have the same score."""
+        found = []
+        for i in order:
+            payload = {"note_id": self.NOTES[i], "type": "note", "title": str(i), "tags": []}
+            point_id = f"point-{i}"
+            if fragment:
+                # The ID of a fragment says nothing about the order of its sources.
+                payload["embedding_fragment"] = {
+                    **{"schema": 1, "source_hash": "0" * 64, "start": 1, "end": 2},
+                    **{"parent_id": point_id, "index": 1, "count": 2},
+                }
+                point_id = f"fragment-{9 - i}"
+            found.append(SimpleNamespace(id=point_id, score=0.5, payload=payload))
+        return found
+
+    @pytest.mark.parametrize("fragment", [False, True])
+    @pytest.mark.parametrize("degraded", [False, True])
+    async def test_default_search(self, engine, fragment, degraded):
+        if degraded:
+            engine.embedder.embed_single_cached.side_effect = CircuitBreakerOpenError("down", 1)
+        for order in ([0, 1, 2, 3], [3, 1, 2, 0], [2, 3, 0, 1]):
+            engine._mock_client.query_points_groups = AsyncMock(
+                side_effect=lambda *_, using, order=order, **__: SimpleNamespace(
+                    groups=[
+                        SimpleNamespace(id=hit.id, hits=[hit])
+                        for hit in self.hits(
+                            order if using == "dense" else reversed(order), fragment
+                        )
+                    ]
+                )
+            )
+            results = await engine.search("text", limit=3)
+            assert [result.note.title for result in results] == ["0", "1", "2"]
+
+    @pytest.mark.parametrize("options", [{"mode": "chunk"}, {"type_filter": "note"}])
+    async def test_keyword_fallback(self, engine, options):
+        engine.embedder.embed_single_cached.side_effect = CircuitBreakerOpenError("down", 1)
+        for order in ([0, 1, 2, 3], [3, 1, 2, 0]):
+            hits = self.hits(order)
+            engine._mock_client.query_points.return_value = SimpleNamespace(points=hits)
+            # As in the hybrid search, the ID of the group counts, not that of its best point.
+            hits = self.hits(order, fragment=True)
+            engine._mock_client.query_points_groups.return_value = SimpleNamespace(
+                groups=[SimpleNamespace(id=h.payload["note_id"], hits=[h]) for h in hits]
+            )
+            results = await engine.search("text", limit=3, **options)
+            assert [result.note.title for result in results] == ["0", "1", "2"]
+
+    async def test_similar_notes(self, engine):
+        client = engine._mock_client
+        client.scroll.return_value = ([SimpleNamespace(vector={"dense": [1.0]})], None)
+        for order in ([0, 1, 2, 3], [3, 1, 2, 0]):
+            hits = self.hits(order)
+            client.query_points_groups.return_value = SimpleNamespace(
+                groups=[SimpleNamespace(id=h.payload["note_id"], hits=[h]) for h in hits]
+            )
+            client.retrieve.return_value = hits
+            results = await engine.find_similar(UUID(self.NOTES[4]), limit=3)
+            assert [result.note.title for result in results] == ["0", "1", "2"]

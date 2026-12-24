@@ -11,7 +11,6 @@ import mcp_notes.tools.facts as facts_mod
 from mcp_notes.facts import FactStore
 
 # Import server functions directly for testing
-from mcp_notes.server import query_facts
 from tests.tool_calls import (
     add_fact,
     add_facts_batch,
@@ -19,6 +18,7 @@ from tests.tool_calls import (
     find_connections,
     get_entity,
     list_facts,
+    query_facts,
     update_fact,
 )
 
@@ -412,10 +412,12 @@ class TestGetEntity:
 
         result = await get_entity("John")
 
-        assert result["entity"] == "John"
-        assert len(result["as_subject"]) == 2
-        assert len(result["as_object"]) == 1
-        assert result["total_facts"] == 3
+        # The latest first, whether John is the subject or the object
+        assert [(f["subject"], f["object"]) for f in result] == [
+            ("Alice", "John"),
+            ("John", "Acme"),
+            ("John", "Jane"),
+        ]
 
     @pytest.mark.asyncio
     async def test_get_entity_with_type(self, temp_fact_store):
@@ -437,7 +439,7 @@ class TestGetEntity:
 
         result = await get_entity("Python", entity_type="language")
 
-        assert result["total_facts"] == 1
+        assert [fact["object"] for fact in result] == ["Guido"]
 
 
 class TestListFacts:
@@ -445,15 +447,14 @@ class TestListFacts:
 
     @pytest.mark.asyncio
     async def test_list_facts(self, temp_fact_store):
-        """List facts as summaries."""
+        """A list has the same fields as a filtered one."""
         await add_fact(subject="A", predicate="p", object="B")
         await add_fact(subject="C", predicate="p", object="D")
 
         result = await list_facts()
 
         assert len(result) == 2
-        # Summaries have source_count
-        assert "source_count" in result[0]
+        assert result[0] == (await list_facts(subject="C"))[0]
 
     @pytest.mark.asyncio
     async def test_list_facts_with_filter(self, temp_fact_store):
@@ -611,10 +612,9 @@ class TestFactDateRangeValidation:
 
 
 class TestFactIndexSync:
-    """Fact mutations must keep the semantic fact index in sync:
-    search_facts reads straight from the Qdrant payload with no existence check
-    against the store, so a deleted fact's stale point would keep being returned
-    and created or updated facts would be missing or stale."""
+    """Fact mutations must keep the semantic fact index in sync, or created and
+    updated facts would be missing or found by their old text, and deleted ones
+    would take the place of others among the results."""
 
     @pytest.mark.asyncio
     async def test_add_fact_indexes_created_fact(self, temp_fact_store, monkeypatch):
@@ -627,9 +627,8 @@ class TestFactIndexSync:
         assert str(indexer.index_fact.await_args.args[0].id) == created["id"]
 
     @pytest.mark.asyncio
-    async def test_add_facts_batch_indexes_in_one_incremental_pass(
-        self, temp_fact_store, monkeypatch
-    ):
+    async def test_add_facts_batch_indexes_each_added_fact(self, temp_fact_store, monkeypatch):
+        """Not in one index_all() pass, whose retries cannot be bounded for a waiting caller."""
         indexer = AsyncMock()
         monkeypatch.setattr(facts_mod, "get_fact_indexer", AsyncMock(return_value=indexer))
 
@@ -641,8 +640,9 @@ class TestFactIndexSync:
         )
 
         assert result["added"] == 2
-        indexer.index_all.assert_awaited_once_with(force=False)
-        indexer.index_fact.assert_not_awaited()
+        indexed = [str(call.args[0].id) for call in indexer.index_fact.await_args_list]
+        assert indexed == [row["id"] for row in result["results"]]
+        indexer.index_all.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_add_fact_index_failure_keeps_created_fact(
@@ -664,7 +664,7 @@ class TestFactIndexSync:
         self, temp_fact_store, monkeypatch, caplog
     ):
         indexer = AsyncMock()
-        indexer.index_all.side_effect = RuntimeError("index unavailable")
+        indexer.index_fact.side_effect = RuntimeError("index unavailable")
         monkeypatch.setattr(facts_mod, "get_fact_indexer", AsyncMock(return_value=indexer))
 
         with caplog.at_level("WARNING", logger=facts_mod.__name__):
@@ -675,14 +675,9 @@ class TestFactIndexSync:
                 ]
             )
 
-        assert result == {
-            "added": 2,
-            "duplicates": 0,
-            "errors": [],
-            "total_processed": 2,
-        }
+        assert (result["added"], result["duplicates"], result["errors"]) == (2, 0, [])
         assert temp_fact_store.count() == 2
-        assert "Failed to index 2 added facts" in caplog.text
+        assert caplog.text.count("Failed to index fact") == 2
 
     @pytest.mark.asyncio
     async def test_delete_fact_removes_point_from_index(self, temp_fact_store, monkeypatch):

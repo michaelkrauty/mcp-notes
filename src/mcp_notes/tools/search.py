@@ -1,9 +1,15 @@
 """Search and list tools for notes."""
 
+from typing import Literal
+
+from vector_core.mcp import wrap_mcp_error_envelope
+
 from mcp_notes.app import mcp
 from mcp_notes.ops import Deps
 from mcp_notes.ops import search as _ops
 from mcp_notes.singletons import get_search, get_store
+from mcp_notes.tools.annotations import READ_ONLY, Limit, SearchLimit
+from mcp_notes.tools.errors import report_exceptions
 
 
 def _deps() -> Deps:
@@ -11,16 +17,18 @@ def _deps() -> Deps:
     return Deps(get_store=get_store, get_search=get_search)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
+@wrap_mcp_error_envelope
+@report_exceptions
 async def search_notes(
     query: str = "",
-    limit: int = 10,
+    limit: SearchLimit | None = None,
     tags: list[str] | None = None,
     category: str | None = None,
     after: str | None = None,
     before: str | None = None,
     similar_to: str | None = None,
-) -> list[dict]:
+) -> dict:
     """
     Search notes by meaning and keywords, or find notes similar to a given note.
 
@@ -28,11 +36,11 @@ async def search_notes(
 
     Args:
         query: Search text with optional filters
-        limit: Max results (up to 100)
+        limit: Max results (default 10)
         tags: Additional tag filters
         category: Additional category filter
-        after: Created after this ISO date
-        before: Created before this ISO date
+        after: Created on or after this date (YYYY-MM-DD)
+        before: Created before this date (YYYY-MM-DD)
         similar_to: Note UUID. Cannot be combined with query or filters
     """
     return await _ops.search_notes(
@@ -47,20 +55,22 @@ async def search_notes(
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
+@wrap_mcp_error_envelope
+@report_exceptions
 async def list_notes(
     tags: list[str] | None = None,
     category: str | None = None,
-    sort_by: str = "modified",
-    limit: int = 50,
-) -> list[dict]:
+    sort_by: Literal["modified", "created", "title"] = "modified",
+    limit: Limit = 50,
+) -> dict:
     """
     List note summaries without searching.
 
     Args:
         tags: Filter by tags (all must match)
         category: Category path, including its children
-        sort_by: "modified", "created" or "title"
+        sort_by: Latest modified or created first, or by title
         limit: Max results
     """
     return await _ops.list_notes(

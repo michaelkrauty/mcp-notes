@@ -10,7 +10,8 @@ from pathlib import Path
 from vector_core import EmbeddingClient, QdrantStorage
 from vector_core.settings import settings as vector_settings
 
-from mcp_notes.server import create_note, get_indexer, get_search, search_notes
+from mcp_notes.singletons import get_indexer, get_search
+from tests.tool_calls import create_note
 
 
 def test_bootstrap_replaces_ambient_paths_and_cleans_actual_cache_writes(tmp_path):
@@ -92,9 +93,9 @@ async def test_offline_collection_indexes_and_searches_without_services(
     assert (await get_indexer()).embedder._embed_prepared_batch.await_count > 0
     # The search engine reads what the indexer wrote through its own handle,
     # on the dense path rather than the sparse-only fallback.
-    results = await search_notes(query="indexed")
-    assert {r["note"]["id"] for r in results} == {created["id"]}
-    assert not any(r["degraded"] for r in results)
+    results = await (await get_search()).search("indexed")
+    assert {str(r.note.id) for r in results} == {created["id"]}
+    assert not results.degraded
 
 
 async def test_tools_keep_configured_services_without_offline_opt_in(tmp_notes_dir):

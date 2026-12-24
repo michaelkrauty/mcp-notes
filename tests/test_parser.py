@@ -6,8 +6,8 @@ from uuid import uuid4
 import pytest
 
 from mcp_notes.storage.parser import (
-    FrontmatterTooLargeError,
     MAX_FRONTMATTER_SIZE,
+    FrontmatterTooLargeError,
     extract_inline_links,
     parse_note,
     serialize_note,

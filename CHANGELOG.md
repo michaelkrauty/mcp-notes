@@ -1,5 +1,63 @@
 # Changelog
 
+## [3.0.0] - 2026-12-23
+
+Requires vector-core 2.0.0 and Qdrant 1.16 or later. Existing indexes keep working. Keyword search now also matches names such as `MAX_RETRIES` as a whole, but in older notes only once `notes index --force` has embedded them again.
+
+### Changed
+
+- **Breaking:** The MCP server provides 18 tools instead of 13.
+
+  | Removed | Use instead |
+  |---------|-------------|
+  | `manage_facts(action="add")`, `"add_batch"` | `add_facts(facts=[...])` |
+  | `manage_facts(action="update")` | `edit_fact` |
+  | `manage_facts(action="delete")` | `delete_fact` |
+  | `manage_facts(action="verify")` | `verify_facts` |
+  | `manage_facts(action="revalidate")` | `revalidate_sources` |
+  | `organize_notes(action="list_tags")`, `"list_categories"` | `list_organization(kind="tags")`, `"categories"` |
+  | `organize_notes(action="rename_tag")`, `"merge_tags"` | `organize_notes(kind="tag", sources=[...], target=...)` |
+  | `organize_notes(action="move_category")` | `organize_notes(kind="category", sources=[...], target=...)` |
+
+- **Breaking:** `organize_notes` only previews its changes unless `dry_run` is false.
+- **Breaking:** Lists and searches return `{"results": [...], "truncated": ..., "notes": [...]}`, both from the tools and with `--json`. `truncated` tells whether there are more results than the limit. `notes` holds remarks, such as that only keywords were compared because the embedding service was unavailable.
+- **Breaking:** Search results have the fields of the note next to `score` instead of in `note`. Glossary and fact searches return whole entries and facts instead of an excerpt. `query_facts` lists whole facts, with `sources` instead of `source_count`, returns those of an `entity` as one list, and gives the ID of a neighbor's fact as `id` instead of `fact_id`. Listing categories no longer returns `total_notes`.
+- **Breaking:** A failed tool call returns `{"error": {"code": ..., "message": ...}}` and is marked with `isError`. With `--json`, the CLI prints the same object on stdout.
+- **Breaking:** Adding a batch of facts returns the ID and status of every stored row in `results`, and rejects unknown fields. `verify_facts` returns the facts with stale sources in `results` instead of `stale`, and an error for an unknown fact. The `glossary` counts of `index_notes` are `total` and `indexed`, where the latter no longer includes unchanged entries.
+- **Breaking:** The CLI exits with 2 if a setting is wrong, and with 1 if `notes facts add -F` rejected some of the rows, after printing the result.
+- Commands that need no search, such as `notes ls` and `notes facts ls`, start four to six times faster, as they no longer load the Qdrant client.
+- If the embedding service is unavailable, changing a note, fact or glossary entry retries for up to 30 seconds and indexing for up to ten minutes. Indexing then stops and reports the outage in `error` instead of trying every other note.
+- `notes index --force` replaces notes one by one, so the others can be found if it is interrupted.
+
+### Added
+
+- Notes have the `path` of their file in every listing, search and lookup, and `notes ls --files` and `notes search --files` print nothing else.
+- `notes show`, `edit`, `rm`, `restore` and `search --similar` accept the path of a note instead of its UUID, and `show` and `rm` several notes. A copy or hard link of a note does not stand for it.
+- `notes search` works with filters alone, such as `notes --after 2026-01-01`.
+- `revalidate_sources(fact_id=...)` and `notes facts verify ID --revalidate` mark only the sources of one fact as current.
+- `notes facts --entity` and `--neighbors` accept `-n`, and `query_facts` applies `limit` to them.
+- The CLI describes every command and option in its help, warns if the limit cut off a list, suggests a command for a mistyped one, and understands `notes help`.
+- The server gives clients instructions, tells which tools only read or can overwrite data, and declares the accepted values of parameters and the fields of a fact.
+
+### Fixed
+
+- An invalid `after` or `before` date is an error, both as an argument and anywhere in the query. The MCP server took it for 1970-01-01.
+- Searches with a date, `-tag:` or `title:` find every matching note. Only the best matches for the text were checked, which left out the others.
+- `ls` and `list` list entries after `notes gloss`, `facts`, `tags` and `cat`, also with options before them. `notes facts ls` and `notes gloss ls` searched for "ls".
+- `notes new` without content no longer creates a blank note from empty input. Use `--content ''` for one.
+- Tools reject unknown arguments, which were dropped, and combinations of which they would ignore a part, such as the `fact_id` that `manage_facts` ignored when revalidating sources. They also reject calls with nothing to search for or to change, and finding notes similar to one that does not exist.
+- Revalidating sources with an empty source ID is an error. It applied to every source of the given type.
+- Revalidating sources waits for indexing in progress, and updates the facts in the search index.
+- Rejected rows of a batch of facts come with the reason, and `true` is no longer taken for a confidence of 1.0.
+- Facts and glossary entries that were deleted while the index was unavailable no longer turn up in searches.
+- `mcp-notes --help` and `--version` no longer start the server.
+- Changing or deleting a note removes the keywords that it was indexed with, also if an earlier release split them differently, so keyword scores stay correct.
+- `index_healthy` is false if a fact could not be indexed.
+- Search results with equal scores have a stable order.
+- `NOTES_SEARCH_LIMIT_DEFAULT`, from 1 to 100, applies to searches without a limit. It had no effect.
+- A closed output pipe, as in `notes ls | head -1`, is not an error.
+- Notes that were added or moved by other means, such as `git pull`, can be read, changed and deleted. An added note has to be listed, indexed or named by its path first.
+
 ## [2.0.0] - 2026-12-22
 
 ### Changed

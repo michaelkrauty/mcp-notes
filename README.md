@@ -8,7 +8,7 @@ Supports stateless MCP `2026-07-28` requests and legacy MCP clients from the sam
 
 - **Python 3.12+**
 - **Linux or macOS** (uses POSIX file locking via vector-core; not compatible with Windows)
-- [Qdrant](https://qdrant.tech/) vector database (default: `localhost:6333`)
+- [Qdrant](https://qdrant.tech/) 1.16 or later (default: `localhost:6333`)
 - An OpenAI-compatible embedding API (e.g., llama.cpp, Ollama, or any `/v1/embeddings` endpoint; default: `localhost:8080`)
 - **git** (must be on PATH for versioning features)
 
@@ -17,7 +17,7 @@ Supports stateless MCP `2026-07-28` requests and legacy MCP clients from the sam
 Requires [vector-core](https://github.com/michaelkrauty/vector-core).
 
 ```bash
-pip install git+https://github.com/michaelkrauty/vector-core.git@v1.14.0
+pip install git+https://github.com/michaelkrauty/vector-core.git@v2.0.0
 pip install git+https://github.com/michaelkrauty/mcp-notes.git
 ```
 
@@ -37,6 +37,7 @@ notes new "Planning" -t work --content "Review the release checklist"
 notes "release checklist" -n 5 --json
 notes ls -t work --sort modified
 notes show NOTE_ID --links --history
+grep -n TODO $(notes ls -t work --files)
 notes edit NOTE_ID -F draft.md
 notes status
 ```
@@ -47,19 +48,30 @@ Search is the default command. `notes meeting notes` and `notes search "meeting 
 
 | Command | Purpose |
 |---------|---------|
-| `notes [search] QUERY` | Search by meaning and keywords. Filter with `-t TAG` (repeatable), `-c CATEGORY`, `--after DATE`, `--before DATE`, and `-n LIMIT`. `--similar ID` finds related notes instead. |
-| `notes ls`, `show ID` | List notes or read one by UUID. `show` accepts `--links` and `--history`, which includes git commit IDs. |
-| `notes new TITLE`, `edit ID` | Supply Markdown via `--content TEXT`, `-F FILE`, or stdin. Use `--clear-tags` or `--clear-category` to clear metadata. |
-| `notes restore ID VERSION_ID`, `rm ID` | Restore a git version or delete a note. `show ID --history` also finds the versions of a deleted note. |
+| `notes [search] QUERY` | Search by meaning and keywords. Filter with `-t TAG` (repeatable), `-c CATEGORY`, and `--after` or `--before YYYY-MM-DD`, also without a query. `-n` limits the results. `--similar NOTE` finds related notes instead. |
+| `notes ls`, `show NOTE...` | List notes or read them. `show` accepts `--links` and `--history`, which includes git commit SHAs. |
+| `notes new TITLE`, `edit NOTE` | Supply Markdown via `--content TEXT`, `-F FILE`, or stdin. An empty note needs `--content ''`. Use `--clear-tags` or `--clear-category` to clear metadata. |
+| `notes restore NOTE VERSION`, `rm NOTE...` | `restore` brings back the version with a commit SHA from `show NOTE --history`, also of a deleted note. `rm` deletes notes, which stay in the git history. |
 | `notes tags`, `cat` | List tags and categories. `tags rename`, `tags merge`, and `cat mv` preview affected notes unless you pass `--apply`. |
 | `notes gloss [QUERY]` | List or search glossary entries. `--exact` looks up a term or alias. `gloss set` updates or creates an entry and `gloss rm` removes one. |
 | `notes facts [QUERY]` | List or search facts, filter with `--subject`, `--predicate`, and `--object`, or traverse them with `--entity`, `--neighbors`, and `--from A --to B`. Change them with `facts add`, `edit`, and `rm`. |
-| `notes facts verify [ID]` | Check fact sources. After reviewing a changed source, mark it as current with `--revalidate --source-id ID`. |
+| `notes facts verify [ID]` | Check fact sources. After reviewing a changed source, mark it as current with `--revalidate` and the fact's ID, or `--source-id ID` for every fact that cites it. |
 | `notes status`, `index [--force]` | Inspect health and embedding settings, or index changed notes, facts, and glossary entries. `--force` rebuilds the index. |
+
+`NOTE` is a UUID or the path of the note's own file, not of a copy. `search` and `ls` print both, or only the paths with `--files`. `ls` and `list` list whatever they follow, as in `notes facts ls`.
 
 The CLI does not run the server's startup indexing task. Run `notes index` after editing files outside the CLI. For command examples and automation guidance, run `notes skill` or see [SKILL.md](skills/notes/SKILL.md). `notes skill --path` prints its installed location.
 
-Global flags work before or after commands. Use `--json` for one JSON value on stdout, `-q` to suppress informational messages, `-v` or `-vv` for more logging, and `--no-color` for plain output. Errors go to stderr with empty stdout. Exit codes: `0` success (including no matches), `1` runtime failure, `2` invalid usage or input, `130` interrupted.
+Global flags work before or after commands: `--json`, `-q` to suppress informational messages, `-v` or `-vv` for more logging, and `--no-color` for plain output. Exit codes: `0` success (including no matches), `1` runtime failure or incomplete work, `2` invalid usage, input, or configuration, `130` interrupted.
+
+With `--json`, a command prints one JSON value on stdout, also if it fails:
+
+```
+{"results": [...], "truncated": false, "notes": [...]}    # lists and searches
+{"error": {"code": "note_not_found", "message": "..."}}   # errors
+```
+
+`truncated` says that the limit cut off more results, and `notes` holds remarks, such as that the embedding service was unavailable. The MCP tools return the same objects, and mark errors with `isError`.
 
 ### MCP server
 
@@ -96,7 +108,7 @@ claude mcp add notes -- mcp-notes
 
 ## Tools
 
-The server provides 13 tools and no resources.
+The server provides 18 tools and no resources.
 
 | Tool | Description |
 |------|-------------|
@@ -106,15 +118,20 @@ The server provides 13 tools and no resources.
 | `create_note` | Create a note with an auto-generated UUID |
 | `update_note` | Change the title, content, tags, or category, or restore a version with `restore_version` |
 | `delete_note` | Delete a note (keeps git history) |
-| `organize_notes` | List, rename, or merge tags, and list or move categories. `dry_run` previews changes |
+| `list_organization` | List tags or categories with their note counts |
+| `organize_notes` | Rename or merge tags, or move a category. Previews the changes unless `dry_run` is false |
 | `query_glossary` | Look up a term or alias, search by meaning, or list entries |
 | `manage_glossary` | Add, update, or delete an entry |
 | `query_facts` | Search, filter, or list facts, get an entity or its neighbors, or find paths between entities |
-| `manage_facts` | Add (one or a batch), update, or delete facts, and verify or revalidate their sources |
-| `get_status` | Note health (parse errors, broken links, orphans) and embedding configuration (read-only) |
+| `add_facts` | Add one or more facts, optionally with their sources |
+| `edit_fact` | Change the context, confidence, or validity dates of a fact |
+| `delete_fact` | Delete a fact |
+| `verify_facts` | Find facts whose sources were modified or deleted, or check one fact |
+| `revalidate_sources` | Mark sources as current after reviewing them |
+| `get_status` | Note health (parse errors, broken links, orphans) and embedding configuration |
 | `index_notes` | Index changed notes, facts, and glossary entries, or rebuild everything with `force` |
 
-The [changelog](CHANGELOG.md) maps the tools and commands removed in 2.0.0 to their replacements.
+The [changelog](CHANGELOG.md) maps the tools and commands removed in 2.0.0 and 3.0.0 to their replacements.
 
 ## Data Model
 
@@ -165,6 +182,7 @@ Notes stored as `{slug}-{uuid}.md` organized by category subdirectories.
 | `NOTES_GIT_USER_NAME` | `Notes MCP` | Git commit author |
 | `NOTES_GIT_USER_EMAIL` | `notes@localhost` | Git commit email |
 | `NOTES_AUTO_INDEX` | `true` | Auto-index in the background on startup |
+| `NOTES_SEARCH_LIMIT_DEFAULT` | `10` | Search results returned if no limit is given (1 to 100) |
 | `NOTES_COLLECTION_PREFIX` | `notes` | Qdrant collection prefix |
 
 Plus inherited vector-core settings (`VECTOR_QDRANT_URL`, `VECTOR_EMBEDDING_URL`, etc.).
@@ -192,7 +210,7 @@ auto_migrate = "never"  # migrate only with vector-core-embed
 
 `VECTOR_EMBEDDING_*` environment variables take precedence over the profile. Restart the server after changing it.
 
-`vector-core-embed` can migrate an index before the server switches. `get_embedding_status` gives the `logical_collection_name` to pass:
+`vector-core-embed` can migrate an index before the server switches. `get_status` and `notes status` give the `logical_collection_name` to pass:
 
 ```bash
 vector-core-embed plan notes_0123456789ab --profile large

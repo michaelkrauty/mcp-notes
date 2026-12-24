@@ -29,6 +29,9 @@ os.environ.pop("VECTOR_COLLECTION_NAME", None)
 # Never read the host's embedding profiles.
 os.environ["VECTOR_EMBEDDING_CONFIG"] = ""
 os.environ.pop("VECTOR_EMBEDDING_PROFILE_NAME", None)
+# An unavailable service fails at once instead of being waited for.
+os.environ["VECTOR_EMBEDDING_DOCUMENT_RETRY_TIMEOUT_SECONDS"] = "0"
+os.environ["VECTOR_EMBEDDING_QUERY_RETRY_TIMEOUT_SECONDS"] = "0"
 
 # Settings read the environment once, at import, and an unset embedding
 # dimension leaves collection creation raising "embedding_dim not yet
@@ -40,7 +43,7 @@ os.environ.pop("VECTOR_EMBEDDING_PROFILE_NAME", None)
 # library auto-detect it from the first embedding call, so hardcoding one would
 # silently pin the suite to a width the configured service may not return, and
 # every collection built from it would be incompatible. So: ask the service.
-# One request settles both questions this suite needs answered — whether the
+# One request settles both questions this suite needs answered: whether the
 # service is usable at all, and how wide its vectors are.
 
 _FALLBACK_EMBEDDING_DIM = 128
@@ -88,6 +91,9 @@ from types import SimpleNamespace  # noqa: E402
 from unittest.mock import AsyncMock  # noqa: E402
 
 import pytest  # noqa: E402 - must follow the environment default above
+from vector_core.settings import settings as _vector_settings  # noqa: E402
+
+vars(_vector_settings)  # Read the environment now, before a test changes it.
 
 
 @pytest.fixture(autouse=True)
@@ -290,6 +296,8 @@ async def offline_collection(request, tmp_path, monkeypatch, offline_identity_re
     from vector_core import EmbeddingClient, QdrantStorage  # noqa: PLC0415
     from vector_core.settings import settings as vector_settings  # noqa: PLC0415
 
+    import mcp_notes.indexing.indexer as indexer_module  # noqa: PLC0415
+    import mcp_notes.search.engine as engine_module  # noqa: PLC0415
     import mcp_notes.singletons as singletons_module  # noqa: PLC0415
 
     if requires_full_stack.mark in request.node.iter_markers("skipif"):
@@ -337,18 +345,22 @@ async def offline_collection(request, tmp_path, monkeypatch, offline_identity_re
         return client
 
     def offline(component):
-        return lambda note_store: component(
-            note_store=note_store, storage=offline_storage(), embedder=offline_embedder()
-        )
+        def create(note_store, storage=None, embedder=None, **options):
+            return component(
+                note_store=note_store,
+                storage=storage or offline_storage(),
+                embedder=embedder or offline_embedder(),
+                **options,
+            )
+
+        return create
 
     # The getters build the indexer and search engine, and the glossary and
     # fact indexers borrow the indexer's storage and embedder, so patching
     # these two constructors covers every vector client the tools reach, and
     # keeps covering them when a test resets or cleans up the singletons.
-    monkeypatch.setattr(singletons_module, "NoteIndexer", offline(singletons_module.NoteIndexer))
-    monkeypatch.setattr(
-        singletons_module, "NoteSearchEngine", offline(singletons_module.NoteSearchEngine)
-    )
+    monkeypatch.setattr(indexer_module, "NoteIndexer", offline(indexer_module.NoteIndexer))
+    monkeypatch.setattr(engine_module, "NoteSearchEngine", offline(engine_module.NoteSearchEngine))
     async_singletons = (
         singletons_module._indexer,
         singletons_module._search_engine,

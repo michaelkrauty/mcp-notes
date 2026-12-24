@@ -26,7 +26,6 @@ def convert_note_payload(
     payload: dict,
     score: float,
     highlights: list[str] | None = None,
-    degraded: bool = False,
 ) -> SearchResult | None:
     """
     Convert a note/chunk payload to SearchResult.
@@ -35,7 +34,6 @@ def convert_note_payload(
         payload: Qdrant point payload
         score: Search score
         highlights: Optional highlight snippets
-        degraded: True if using sparse-only fallback (embedding service unavailable)
 
     Returns:
         SearchResult or None if conversion fails
@@ -57,7 +55,7 @@ def convert_note_payload(
         category=payload.get("category"),
         created=created,
         modified=modified,
-        excerpt=content[:settings.excerpt_length] if content else "",
+        excerpt=content[: settings.excerpt_length] if content else "",
     )
 
     return SearchResult(
@@ -65,7 +63,6 @@ def convert_note_payload(
         score=score,
         highlights=highlights or [],
         result_type=point_type,
-        degraded=degraded,
     )
 
 
@@ -73,7 +70,6 @@ def convert_glossary_payload(
     payload: dict,
     score: float,
     highlights: list[str] | None = None,
-    degraded: bool = False,
 ) -> SearchResult | None:
     """
     Convert a glossary payload to SearchResult.
@@ -82,7 +78,6 @@ def convert_glossary_payload(
         payload: Qdrant point payload
         score: Search score
         highlights: Optional highlight snippets
-        degraded: True if using sparse-only fallback (embedding service unavailable)
 
     Returns:
         SearchResult or None if conversion fails
@@ -99,7 +94,7 @@ def convert_glossary_payload(
     definition = payload.get("definition", "")
     domain_val = payload.get("domain")
 
-    excerpt = f"{term}: {expansion}. {definition}"[:settings.excerpt_length]
+    excerpt = f"{term}: {expansion}. {definition}"[: settings.excerpt_length]
 
     summary = NoteSummary(
         id=glossary_id,
@@ -116,7 +111,6 @@ def convert_glossary_payload(
         score=score,
         highlights=highlights or [],
         result_type="glossary",
-        degraded=degraded,
     )
 
 
@@ -124,7 +118,6 @@ def convert_fact_payload(
     payload: dict,
     score: float,
     highlights: list[str] | None = None,
-    degraded: bool = False,
 ) -> SearchResult | None:
     """
     Convert a fact payload to SearchResult.
@@ -133,7 +126,6 @@ def convert_fact_payload(
         payload: Qdrant point payload
         score: Search score
         highlights: Optional highlight snippets
-        degraded: True if using sparse-only fallback (embedding service unavailable)
 
     Returns:
         SearchResult or None if conversion fails
@@ -154,7 +146,7 @@ def convert_fact_payload(
     excerpt = f"{subject} {predicate} {object_val}"
     if context:
         excerpt = f"{excerpt} ({context})"
-    excerpt = excerpt[:settings.excerpt_length]
+    excerpt = excerpt[: settings.excerpt_length]
 
     # Use entity types as pseudo-tags
     fact_tags = []
@@ -178,7 +170,6 @@ def convert_fact_payload(
         score=score,
         highlights=highlights or [],
         result_type="fact",
-        degraded=degraded,
     )
 
 
@@ -186,7 +177,6 @@ def convert_payload(
     payload: dict,
     score: float,
     highlights: list[str] | None = None,
-    degraded: bool = False,
 ) -> SearchResult | None:
     """
     Convert any payload type to SearchResult.
@@ -197,7 +187,6 @@ def convert_payload(
         payload: Qdrant point payload
         score: Search score
         highlights: Optional highlight snippets
-        degraded: True if using sparse-only fallback (embedding service unavailable)
 
     Returns:
         SearchResult or None if conversion fails
@@ -205,9 +194,9 @@ def convert_payload(
     point_type = payload.get("type", "note")
 
     if point_type == "glossary":
-        return convert_glossary_payload(payload, score, highlights, degraded)
+        return convert_glossary_payload(payload, score, highlights)
     elif point_type == "fact":
-        return convert_fact_payload(payload, score, highlights, degraded)
+        return convert_fact_payload(payload, score, highlights)
     else:
         # note or chunk
-        return convert_note_payload(payload, score, highlights, degraded)
+        return convert_note_payload(payload, score, highlights)

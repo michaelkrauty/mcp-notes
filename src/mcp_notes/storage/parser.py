@@ -4,6 +4,7 @@ import logging
 import re
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from pathlib import Path
 from uuid import UUID
 
 import yaml
@@ -46,6 +47,8 @@ class ParsedNote:
     raw_frontmatter: dict
     body: str  # Content without frontmatter
 
+    path: Path | None = None  # The file it was read from
+
 
 FRONTMATTER_PATTERN = re.compile(
     r"^---\s*\n(.*?)\n---\s*\n",
@@ -71,7 +74,7 @@ def parse_note(file_content: str) -> ParsedNote:  # noqa: PLR0912
         raise ValueError("Note missing YAML frontmatter (---...---)")
 
     frontmatter_str = match.group(1)
-    body = file_content[match.end():]
+    body = file_content[match.end() :]
 
     # Check frontmatter size before parsing (prevents memory exhaustion DoS)
     frontmatter_bytes = len(frontmatter_str.encode("utf-8"))
