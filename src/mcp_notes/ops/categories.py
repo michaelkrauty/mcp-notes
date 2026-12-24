@@ -1,35 +1,25 @@
 """Category management operations for notes.
 
 Operations:
-- list_categories: List all categories with note counts and hierarchy
+- list_categories: List all categories with note counts
 - move_category: Move/rename a category
 """
 
-from mcp_notes.models import CategoryInfo, CategoryTree
+from collections import Counter
+
+from vector_core.cli_utils import make_list_envelope
+from vector_core.errors import ErrorCode, error_response
+
 from mcp_notes.ops._deps import DEFAULT_DEPS, Deps
 from mcp_notes.ops._mutation import collection_mutation, prepare_collection_mutation, preview
+from mcp_notes.settings import settings
 from mcp_notes.storage.slugify import slugify_category_path
 
 
 async def list_categories(*, deps: Deps = DEFAULT_DEPS) -> dict:
-    """List all categories with note counts and hierarchy."""
-    store = deps.get_store()
-
-    category_counts: dict[str, int] = {}
-    for summary in store.list_all():
-        if summary.category:
-            category_counts[summary.category] = category_counts.get(summary.category, 0) + 1
-
-    # Build flat list
-    categories = [
-        CategoryInfo(path=path, count=count, children=[])
-        for path, count in sorted(category_counts.items())
-    ]
-
-    return CategoryTree(
-        categories=categories,
-        total_notes=store.count(),
-    ).model_dump(mode="json")
+    """List all categories with note counts. A child category has a count of its own."""
+    counts = Counter(note.category for note in deps.get_store().list_all() if note.category)
+    return make_list_envelope([{"path": path, "count": n} for path, n in sorted(counts.items())])
 
 
 @collection_mutation
@@ -37,7 +27,7 @@ async def move_category(
     old_path: str,
     new_path: str,
     *,
-    dry_run: bool = False,
+    dry_run: bool = True,
     deps: Deps = DEFAULT_DEPS,
 ) -> dict:
     """Move/rename a category."""
@@ -50,13 +40,15 @@ async def move_category(
     # re-slugifies on write regardless).
     old_norm = slugify_category_path(old_path)
     new_norm = slugify_category_path(new_path)
+    if not old_norm:
+        return error_response(ErrorCode.VALIDATION_FAILED, "Source category cannot be empty")
 
     if not dry_run:
         await prepare_collection_mutation(deps.mutation_indexer)
     matches = [
         s
         for s in store.list_all()
-        if old_norm
+        if old_norm != new_norm
         and s.category
         and (s.category == old_norm or s.category.startswith(old_norm + "/"))
     ]
@@ -88,5 +80,5 @@ async def move_category(
             git.commit_update(summary.id, summary.title, path=new_note_path)
 
     if matches:
-        await indexer.index_all()
+        await indexer.index_all(retry_timeout=settings.interactive_retry_timeout)
     return {"updated_count": len(matches)}

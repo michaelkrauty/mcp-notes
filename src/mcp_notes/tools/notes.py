@@ -1,6 +1,7 @@
 """Note CRUD tools, including links and version history."""
 
 from vector_core.errors import ErrorCode, error_response
+from vector_core.mcp import wrap_mcp_error_envelope
 
 from mcp_notes.app import mcp
 from mcp_notes.ops import Deps
@@ -8,6 +9,8 @@ from mcp_notes.ops import notes as _ops
 from mcp_notes.ops import versioning as _versioning
 from mcp_notes.singletons import get_git, get_indexer, get_links, get_note_service, get_store
 from mcp_notes.tools import mutation
+from mcp_notes.tools.annotations import DESTRUCTIVE, MUTATING, READ_ONLY, Limit
+from mcp_notes.tools.errors import report_exceptions
 
 
 def _deps() -> Deps:
@@ -22,12 +25,14 @@ def _deps() -> Deps:
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
+@wrap_mcp_error_envelope
+@report_exceptions
 async def read_note(
     note_id: str,
     include_links: bool = False,
     include_history: bool = False,
-    history_limit: int = 10,
+    history_limit: Limit = 10,
 ) -> dict:
     """
     Read a note by UUID.
@@ -51,7 +56,9 @@ async def read_note(
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=MUTATING)
+@wrap_mcp_error_envelope
+@report_exceptions
 async def create_note(
     title: str,
     content: str,
@@ -72,7 +79,9 @@ async def create_note(
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=DESTRUCTIVE)
+@wrap_mcp_error_envelope
+@report_exceptions
 async def update_note(
     note_id: str,
     title: str | None = None,
@@ -111,7 +120,9 @@ async def update_note(
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=DESTRUCTIVE)
+@wrap_mcp_error_envelope
+@report_exceptions
 async def delete_note(note_id: str) -> dict:
     """
     Delete a note. It stays recoverable from git history.

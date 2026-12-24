@@ -1,6 +1,7 @@
 """Data models for mcp-notes."""
 
 from datetime import datetime
+from pathlib import Path
 from uuid import UUID
 
 from pydantic import BaseModel, Field
@@ -11,6 +12,7 @@ class Note(BaseModel):
 
     id: UUID
     title: str
+    path: Path | None = None  # Absolute path of its file
     content: str
     tags: list[str] = Field(default_factory=list)
     category: str | None = None
@@ -24,6 +26,7 @@ class NoteSummary(BaseModel):
 
     id: UUID
     title: str
+    path: Path | None = None  # Absolute path of its file
     tags: list[str] = Field(default_factory=list)
     category: str | None = None
     created: datetime
@@ -37,8 +40,13 @@ class SearchResult(BaseModel):
     note: NoteSummary
     score: float
     highlights: list[str] = Field(default_factory=list)  # Matching snippets
-    result_type: str = "note"  # "note", "chunk", or "glossary"
-    degraded: bool = False  # True when using sparse-only fallback (embedding service unavailable)
+    result_type: str = "note"  # "note", "chunk", "glossary" or "fact"
+
+
+class SearchResults(list[SearchResult]):
+    """Results, best first."""
+
+    degraded = False  # True if only keywords were compared, as there was no embedding service
 
 
 class NoteVersion(BaseModel):
@@ -58,21 +66,6 @@ class NoteLinks(BaseModel):
     broken: list[UUID] = Field(default_factory=list)
 
 
-class TagInfo(BaseModel):
-    """Tag with usage count."""
-
-    name: str
-    count: int
-
-
-class CategoryInfo(BaseModel):
-    """Category with hierarchy."""
-
-    path: str
-    count: int
-    children: list["CategoryInfo"] = Field(default_factory=list)
-
-
 class IndexStatus(BaseModel):
     """Indexing status information."""
 
@@ -80,6 +73,7 @@ class IndexStatus(BaseModel):
     indexed_notes: int
     last_indexed: datetime | None = None
     index_healthy: bool
+    error: str | None = None  # Why indexing ended before every note was tried
 
 
 class BrokenLink(BaseModel):
@@ -101,10 +95,3 @@ class NoteChunk(BaseModel):
     end_line: int
     start_char: int = 0
     end_char: int = 0
-
-
-class CategoryTree(BaseModel):
-    """Hierarchical category structure."""
-
-    categories: list[CategoryInfo]
-    total_notes: int

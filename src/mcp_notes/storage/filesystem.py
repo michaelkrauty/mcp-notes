@@ -3,7 +3,6 @@
 import logging
 import os
 import re
-import shutil
 import threading
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -144,6 +143,29 @@ class NoteParseError:
         return f"NoteParseError(path={self.path}, error={self.error_type}: {self.message})"
 
 
+def summarize(parsed: ParsedNote, category: str | None) -> NoteSummary:
+    """Convert a ParsedNote to a NoteSummary, given the category from its path."""
+    excerpt = parsed.body[: settings.excerpt_length]
+    if len(parsed.body) > settings.excerpt_length:
+        # Try to break at word boundary
+        last_space = excerpt.rfind(" ")
+        if last_space > settings.excerpt_length * 0.7:
+            excerpt = excerpt[:last_space] + "..."
+        else:
+            excerpt += "..."
+
+    return NoteSummary(
+        id=parsed.id,
+        title=parsed.title,
+        path=parsed.path,
+        tags=parsed.tags,
+        category=category,  # From path, not frontmatter
+        created=parsed.created,
+        modified=parsed.modified,
+        excerpt=excerpt,
+    )
+
+
 class NoteStore:
     """
     Filesystem-based note storage with nested folder structure.
@@ -230,6 +252,26 @@ class NoteStore:
 
         if not resolved.is_relative_to(self.notes_dir.resolve()):
             raise PathTraversalError(f"Path traversal detected: {path} escapes {self.notes_dir}")
+        return path
+
+    def _current_path(self, note_id: UUID) -> Path:
+        """
+        Get the path of an existing note file.
+
+        A file moved or removed outside the store, as by a git checkout, leaves
+        the index with a stale path. It is rebuilt then, so a moved note is found
+        at its new path and a removed one is reported as missing.
+
+        Raises:
+            NoteNotFoundError: If the note has no file
+            PathTraversalError: If path is a symlink or escapes notes_dir
+        """
+        path = self._note_path(note_id)
+        if not path.exists():
+            self.uuid_index.rebuild_if_path_missing(note_id)
+            path = self._note_path(note_id)
+            if not path.exists():
+                raise NoteNotFoundError(f"Note not found: {note_id}")
         return path
 
     def _build_note_path(
@@ -370,6 +412,7 @@ class NoteStore:
         return Note(
             id=note_id,
             title=title,
+            path=path.absolute(),
             content=file_content,
             tags=tags or [],
             category=self._category_from_path(path),
@@ -392,11 +435,7 @@ class NoteStore:
             NoteNotFoundError: If note doesn't exist
             NoteTooLargeError: If note exceeds max_note_size_kb
         """
-        path = self._note_path(note_id)
-        if not path.exists():
-            # Path in index but file missing - thread-safe rebuild
-            self.uuid_index.rebuild_if_path_missing(note_id)
-            raise NoteNotFoundError(f"Note not found: {note_id}")
+        path = self._current_path(note_id)
 
         # Refuses an oversized note before reading it into memory
         content = read_note_text(path)
@@ -408,6 +447,7 @@ class NoteStore:
         return Note(
             id=parsed.id,
             title=parsed.title,
+            path=path.absolute(),
             content=parsed.content,
             tags=parsed.tags,
             category=category,  # From path, not frontmatter
@@ -450,11 +490,7 @@ class NoteStore:
         note_lock_path = self._get_note_lock_path(note_id)
         with _file_lock(note_lock_path):
             # NOW read path from UUID index (inside lock, so path is stable)
-            old_path = self._note_path(note_id)
-            if not old_path.exists():
-                # Path in index but file missing - thread-safe rebuild
-                self.uuid_index.rebuild_if_path_missing(note_id)
-                raise NoteNotFoundError(f"Note not found: {note_id}")
+            old_path = self._current_path(note_id)
             existing_content = read_note_text(old_path)
             parsed = parse_note(existing_content)
             old_category = self._category_from_path(old_path)
@@ -528,6 +564,7 @@ class NoteStore:
             return Note(
                 id=note_id,
                 title=new_title,
+                path=new_path.absolute(),
                 content=file_content,
                 tags=new_tags,
                 category=self._category_from_path(new_path),
@@ -554,12 +591,7 @@ class NoteStore:
         # Lock on UUID (stable) BEFORE reading path (unstable) to prevent race condition
         note_lock_path = self._get_note_lock_path(note_id)
         with _file_lock(note_lock_path):
-            path = self._note_path(note_id)
-            if not path.exists():
-                # Path in index but file missing - thread-safe rebuild
-                self.uuid_index.rebuild_if_path_missing(note_id)
-                raise NoteNotFoundError(f"Note not found: {note_id}")
-
+            path = self._current_path(note_id)
             parent = path.parent
 
             # Delete file
@@ -575,74 +607,41 @@ class NoteStore:
             return True
 
     def list_all(self) -> list[NoteSummary]:
-        """
-        List all notes as summaries.
-
-        Parse errors are tracked and can be retrieved via get_parse_errors().
-        Symlinks are skipped for security (prevents path traversal attacks).
-
-        Returns:
-            List of NoteSummary objects
-        """
-        if not self.notes_dir.exists():
-            with self._parse_errors_lock:
-                self._last_parse_errors = []
-            return []
-
-        summaries = []
-        parse_errors: list[NoteParseError] = []
-
-        # Security: Use _safe_rglob to skip symlinks and escaped paths
-        for path in _safe_rglob(self.notes_dir, "*.md"):
-            try:
-                content = read_note_text(path)
-                parsed = parse_note(content)
-                category = self._category_from_path(path)
-                summaries.append(self._to_summary(parsed, category))
-            except Exception as e:
-                parse_error = NoteParseError(path, e)
-                parse_errors.append(parse_error)
-                logger.warning(f"Failed to parse {path}: {e}")
-
-        with self._parse_errors_lock:
-            self._last_parse_errors = parse_errors
-        if parse_errors:
-            logger.error(
-                f"Failed to parse {len(parse_errors)} note(s). Use get_parse_errors() for details."
-            )
-
-        return summaries
+        """List all notes as summaries, tracking parse errors like iter_all."""
+        return [summarize(parsed, category) for parsed, category in self.iter_all()]
 
     def iter_all(self) -> Iterator[tuple[ParsedNote, str | None]]:
         """
         Iterate over all notes as (ParsedNote, category) tuples.
 
-        Note: This method also updates _last_parse_errors. After iteration
-        completes, call get_parse_errors() for any failures.
-        Symlinks are skipped for security (prevents path traversal attacks).
+        Files that cannot be read or parsed are skipped. After iteration
+        completes, get_parse_errors() returns them. Symlinks are skipped for
+        security (prevents path traversal attacks).
+
+        Files that did not come from this store, as from a git pull, are added
+        to the UUID index then, so that every listed note can also be read.
 
         Yields:
             Tuple of (ParsedNote, category) for each note file
         """
-        if not self.notes_dir.exists():
-            with self._parse_errors_lock:
-                self._last_parse_errors = []
-            return
-
         parse_errors: list[NoteParseError] = []
+        added: dict[UUID, Path] = {}
 
         # Security: Use _safe_rglob to skip symlinks and escaped paths
         for path in _safe_rglob(self.notes_dir, "*.md"):
             try:
-                content = read_note_text(path)
-                parsed = parse_note(content)
-                category = self._category_from_path(path)
-                yield (parsed, category)
+                parsed = parse_note(read_note_text(path))
             except Exception as e:
-                parse_error = NoteParseError(path, e)
-                parse_errors.append(parse_error)
+                parse_errors.append(NoteParseError(path, e))
                 logger.warning(f"Failed to parse {path}: {e}")
+                continue
+            known = self.uuid_index.get_path(parsed.id)
+            if known is None or (known != path and not known.exists()):
+                added[parsed.id] = path
+            parsed.path = path.absolute()
+            yield parsed, self._category_from_path(path)
 
+        self.uuid_index.add_all(added)
         with self._parse_errors_lock:
             self._last_parse_errors = parse_errors
         if parse_errors:
@@ -712,52 +711,12 @@ class NoteStore:
         with self._parse_errors_lock:
             return self._last_parse_errors.copy()
 
-    def has_parse_errors(self) -> bool:
-        """Check if there were parse errors in the last listing operation."""
-        with self._parse_errors_lock:
-            return len(self._last_parse_errors) > 0
-
-    def _to_summary(self, parsed: ParsedNote, category: str | None) -> NoteSummary:
-        """Convert ParsedNote to NoteSummary with category from path."""
-        excerpt = parsed.body[: settings.excerpt_length]
-        if len(parsed.body) > settings.excerpt_length:
-            # Try to break at word boundary
-            last_space = excerpt.rfind(" ")
-            if last_space > settings.excerpt_length * 0.7:
-                excerpt = excerpt[:last_space] + "..."
-            else:
-                excerpt += "..."
-
-        return NoteSummary(
-            id=parsed.id,
-            title=parsed.title,
-            tags=parsed.tags,
-            category=category,  # From path, not frontmatter
-            created=parsed.created,
-            modified=parsed.modified,
-            excerpt=excerpt,
-        )
-
     def get_summary(self, note_id: UUID) -> NoteSummary:
         """Get summary for a single note."""
-        path = self._note_path(note_id)
-        if not path.exists():
-            # Path in index but file missing (external delete, or a git
-            # checkout/pull that moved or removed it). Rebuild the index, then
-            # re-resolve: a moved/renamed file is repointed to its new path and
-            # read normally, while a genuinely deleted one raises
-            # NoteNotFoundError (from _note_path or the re-check below). Without
-            # this guard a dangling outgoing link raises a bare FileNotFoundError
-            # that crashes the whole get_note_links view instead of being
-            # reported as broken.
-            self.uuid_index.rebuild_if_path_missing(note_id)
-            path = self._note_path(note_id)
-            if not path.exists():
-                raise NoteNotFoundError(f"Note not found: {note_id}")
-        content = read_note_text(path)
-        parsed = parse_note(content)
-        category = self._category_from_path(path)
-        return self._to_summary(parsed, category)
+        path = self._current_path(note_id)
+        parsed = parse_note(read_note_text(path))
+        parsed.path = path.absolute()
+        return summarize(parsed, self._category_from_path(path))
 
     def count(self) -> int:
         """Count total notes (excluding symlinks for security)."""
@@ -780,55 +739,29 @@ class NoteStore:
         """
         return self.uuid_index.get_path(note_id)
 
-    def move_note(
-        self,
-        note_id: UUID,
-        new_category: str | None,
-        new_title: str | None = None,
-    ) -> tuple[Path, Path]:
-        """
-        Move a note to a new category and/or rename it.
+    def locate(self, note_id: UUID) -> Path | None:
+        """The absolute path of a note's file, or None if there is none (any more)."""
+        try:
+            return self._current_path(note_id).absolute()
+        except (NoteNotFoundError, PathTraversalError):
+            return None
 
-        This is a low-level operation for git integration.
-        Prefer using update() which handles all aspects.
-
-        Args:
-            note_id: Note UUID
-            new_category: New category (None for root)
-            new_title: New title for slug (None to keep current)
-
-        Returns:
-            Tuple of (old_path, new_path)
-
-        Raises:
-            NoteNotFoundError: If note doesn't exist
-            NoteTooLargeError: If the title must be read and the note exceeds max_note_size_kb
-        """
-        old_path = self._note_path(note_id)
-        if not old_path.exists():
-            raise NoteNotFoundError(f"Note not found: {note_id}")
-
-        # Get current title if not provided
-        if new_title is None:
-            content = read_note_text(old_path)
-            parsed = parse_note(content)
-            new_title = parsed.title
-
-        new_path = self._build_note_path(note_id, new_title, new_category)
-
-        if old_path == new_path:
-            return (old_path, new_path)
-
-        # Ensure directory exists
-        new_path.parent.mkdir(parents=True, exist_ok=True)
-
-        # Move file
-        shutil.move(str(old_path), str(new_path))
-
-        # Update index
-        self.uuid_index.add(note_id, new_path)
-
-        # Cleanup empty folders
-        self._cleanup_empty_folders(old_path.parent)
-
-        return (old_path, new_path)
+    def id_at(self, path: Path) -> UUID | None:
+        """The ID of the note in this file, or None if it is not a note of this store."""
+        if path.suffix != ".md" or path.is_symlink() or not path.is_file():
+            return None
+        resolved, root = path.resolve(), self.notes_dir.resolve()
+        if not resolved.is_relative_to(root):
+            return None
+        try:
+            note_id = extract_uuid_from_filename(path.name) or parse_note(read_note_text(path)).id
+        except (NoteTooLargeError, ValueError):
+            return None
+        known = self.uuid_index.get_path(note_id)
+        if known is None or not known.exists():
+            self.uuid_index.add(note_id, self.notes_dir / resolved.relative_to(root))
+        elif known.resolve() != resolved:
+            # The ID would lead to the other file, such as the original of a copy or hard link
+            logger.warning(f"{path} has the same note ID as {known}")
+            return None
+        return note_id

@@ -1,16 +1,21 @@
 """Status and indexing tools."""
 
+from vector_core.mcp import wrap_mcp_error_envelope
+
 from mcp_notes.app import mcp
 from mcp_notes.ops import Deps
 from mcp_notes.ops import health as _ops
 from mcp_notes.singletons import (
     get_fact_indexer,
     get_glossary_indexer,
+    get_glossary_store,
     get_indexer,
     get_links,
     get_store,
 )
 from mcp_notes.tools import mutation
+from mcp_notes.tools.annotations import MUTATING, READ_ONLY
+from mcp_notes.tools.errors import report_exceptions
 
 
 def _deps() -> Deps:
@@ -18,6 +23,7 @@ def _deps() -> Deps:
     return Deps(
         get_store=get_store,
         get_links=get_links,
+        get_glossary_store=get_glossary_store,
         get_indexer=get_indexer,
         get_fact_indexer=get_fact_indexer,
         get_glossary_indexer=get_glossary_indexer,
@@ -25,7 +31,9 @@ def _deps() -> Deps:
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
+@wrap_mcp_error_envelope
+@report_exceptions
 async def get_status() -> dict:
     """
     Report note health and the embedding configuration without changing anything.
@@ -37,10 +45,14 @@ async def get_status() -> dict:
     return await _ops.get_status(deps=_deps())
 
 
-@mcp.tool()
+@mcp.tool(annotations=MUTATING)
+@wrap_mcp_error_envelope
+@report_exceptions
 async def index_notes(force: bool = False) -> dict:
     """
     Index notes, facts and glossary entries, such as after editing files externally.
+
+    For facts and glossary entries, "indexed" counts only those that had changed.
 
     Args:
         force: Rebuild everything instead of only indexing changes

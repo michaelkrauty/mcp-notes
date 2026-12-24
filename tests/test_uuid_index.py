@@ -350,50 +350,6 @@ class TestUUIDIndexGetRelativePath:
         assert result is None
 
 
-class TestUUIDIndexGetUuid:
-    """Tests for get_uuid (reverse lookup) method."""
-
-    def test_get_uuid_absolute_path(self, tmp_path):
-        """Get UUID from absolute path."""
-        index = UUIDIndex(tmp_path)
-        notes_dir = tmp_path / "notes"
-        notes_dir.mkdir(parents=True)
-
-        note_id = uuid4()
-        note_path = notes_dir / f"test-{note_id}.md"
-        note_path.touch()
-        index.add(note_id, note_path)
-
-        result = index.get_uuid(note_path)
-        assert result == note_id
-
-    def test_get_uuid_relative_path(self, tmp_path):
-        """Get UUID from relative path."""
-        index = UUIDIndex(tmp_path)
-        notes_dir = tmp_path / "notes"
-        notes_dir.mkdir(parents=True)
-
-        note_id = uuid4()
-        note_path = notes_dir / f"test-{note_id}.md"
-        note_path.touch()
-        index.add(note_id, note_path)
-
-        result = index.get_uuid(Path(f"test-{note_id}.md"))
-        assert result == note_id
-
-    def test_get_uuid_nonexistent(self, tmp_path):
-        """Get UUID for nonexistent path returns None."""
-        index = UUIDIndex(tmp_path)
-        result = index.get_uuid(Path("nonexistent.md"))
-        assert result is None
-
-    def test_get_uuid_outside_notes_dir(self, tmp_path):
-        """Get UUID for path outside notes_dir returns None."""
-        index = UUIDIndex(tmp_path)
-        result = index.get_uuid(Path("/some/other/path.md"))
-        assert result is None
-
-
 class TestUUIDIndexAdd:
     """Tests for add method."""
 
@@ -513,41 +469,13 @@ class TestUUIDIndexCount:
         notes_dir = tmp_path / "notes"
         notes_dir.mkdir(parents=True)
 
-        for i in range(5):
+        for _ in range(5):
             note_id = uuid4()
             note_path = notes_dir / f"test-{note_id}.md"
             note_path.touch()
             index.add(note_id, note_path)
 
         assert index.count() == 5
-
-
-class TestUUIDIndexAllUuids:
-    """Tests for all_uuids method."""
-
-    def test_all_uuids_empty(self, tmp_path):
-        """All UUIDs returns empty list for empty index."""
-        index = UUIDIndex(tmp_path)
-        assert index.all_uuids() == []
-
-    def test_all_uuids_returns_all(self, tmp_path):
-        """All UUIDs returns all indexed UUIDs."""
-        index = UUIDIndex(tmp_path)
-        notes_dir = tmp_path / "notes"
-        notes_dir.mkdir(parents=True)
-
-        note_ids = []
-        for i in range(3):
-            note_id = uuid4()
-            note_ids.append(note_id)
-            note_path = notes_dir / f"test-{note_id}.md"
-            note_path.touch()
-            index.add(note_id, note_path)
-
-        result = index.all_uuids()
-        assert len(result) == 3
-        for note_id in note_ids:
-            assert note_id in result
 
 
 class TestUUIDIndexEnsureLoaded:
@@ -965,7 +893,7 @@ class TestUUIDIndexSharedFile:
 class TestUUIDIndexFreshness:
     """Lookups that miss pick up what other processes wrote, without a rebuild."""
 
-    @pytest.mark.parametrize("lookup", ["get_path", "get_relative_path", "get_uuid", "exists"])
+    @pytest.mark.parametrize("lookup", ["get_path", "get_relative_path", "exists"])
     def test_miss_loads_note_another_instance_added(self, tmp_path, monkeypatch, lookup):
         notes_dir = tmp_path / "notes"
         notes_dir.mkdir(parents=True)
@@ -985,8 +913,6 @@ class TestUUIDIndexFreshness:
             assert reader.get_path(note_id) == path
         elif lookup == "get_relative_path":
             assert reader.get_relative_path(note_id) == path.name
-        elif lookup == "get_uuid":
-            assert reader.get_uuid(path) == note_id
         else:
             assert reader.exists(note_id)
         # The reload kept the entries the reader already had
@@ -1015,7 +941,6 @@ class TestUUIDIndexFreshness:
 
         assert index.get_path(note_id) == path
         assert index.get_relative_path(note_id) == path.name
-        assert index.get_uuid(path) == note_id
         assert index.exists(note_id)
 
     def test_miss_on_unchanged_file_does_not_reread(self, tmp_path, monkeypatch):
@@ -1027,7 +952,7 @@ class TestUUIDIndexFreshness:
         monkeypatch.setattr(index, "_read_file", _fail)
 
         assert index.get_path(uuid4()) is None
-        assert index.get_uuid(notes_dir / "unknown.md") is None
+        assert not index.exists(uuid4())
 
     def test_unreadable_version_is_not_reread_on_every_miss(self, tmp_path, monkeypatch):
         notes_dir = tmp_path / "notes"

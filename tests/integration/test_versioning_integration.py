@@ -103,8 +103,7 @@ class TestNoteVersioning:
     @pytest.mark.asyncio
     async def test_note_history_empty(self, versioned_notes_dir):
         """New note has empty history."""
-        from mcp_notes.server import create_note
-        from tests.tool_calls import get_note_history
+        from tests.tool_calls import create_note, get_note_history
 
         # Create a note
         note = await create_note(
@@ -121,8 +120,7 @@ class TestNoteVersioning:
     @pytest.mark.asyncio
     async def test_note_history_with_updates(self, versioned_notes_dir):
         """Updated note has history."""
-        from mcp_notes.server import create_note, update_note
-        from tests.tool_calls import get_note_history
+        from tests.tool_calls import create_note, get_note_history, update_note
 
         # Create and update
         note = await create_note(
@@ -154,8 +152,7 @@ class TestNoteVersioning:
     @pytest.mark.asyncio
     async def test_restore_version_invalid_commit(self, versioned_notes_dir):
         """Restore with invalid commit returns error."""
-        from mcp_notes.server import create_note
-        from tests.tool_calls import restore_note_version
+        from tests.tool_calls import create_note, restore_note_version
 
         # Create a note
         note = await create_note(
@@ -172,8 +169,13 @@ class TestNoteVersioning:
     @pytest.mark.asyncio
     async def test_restore_version_success(self, versioned_notes_dir):
         """Restore to previous version works."""
-        from mcp_notes.server import create_note, read_note, update_note
-        from tests.tool_calls import get_note_history, restore_note_version
+        from tests.tool_calls import (
+            create_note,
+            get_note_history,
+            read_note,
+            restore_note_version,
+            update_note,
+        )
 
         # Create note with specific content
         original_content = "Original content ABC123."
@@ -274,8 +276,7 @@ class TestNoteLinks:
     @pytest.mark.asyncio
     async def test_get_links_no_links(self, linked_notes_dir):
         """Get links for note with no links."""
-        from mcp_notes.server import create_note
-        from tests.tool_calls import get_note_links
+        from tests.tool_calls import create_note, get_note_links
 
         note = await create_note(
             title="No Links",
@@ -291,8 +292,7 @@ class TestNoteLinks:
     @pytest.mark.asyncio
     async def test_get_links_with_outgoing(self, linked_notes_dir):
         """Get links for note with outgoing links."""
-        from mcp_notes.server import create_note
-        from tests.tool_calls import get_note_links
+        from tests.tool_calls import create_note, get_note_links
 
         # Create target note
         target = await create_note(
@@ -316,8 +316,7 @@ class TestNoteLinks:
     @pytest.mark.asyncio
     async def test_get_links_with_broken(self, linked_notes_dir):
         """Get links for note with broken links."""
-        from mcp_notes.server import create_note
-        from tests.tool_calls import get_note_links
+        from tests.tool_calls import create_note, get_note_links
 
         # Create note with link to non-existent note
         note = await create_note(
@@ -334,8 +333,7 @@ class TestNoteLinks:
     @pytest.mark.asyncio
     async def test_get_links_with_backlinks(self, linked_notes_dir):
         """Get incoming links (backlinks)."""
-        from mcp_notes.server import create_note
-        from tests.tool_calls import get_note_links
+        from tests.tool_calls import create_note, get_note_links
 
         # Create target note
         target = await create_note(
@@ -433,8 +431,7 @@ class TestOrphanNotes:
     @pytest.mark.asyncio
     async def test_get_orphan_notes_all_orphans(self, orphan_notes_dir):
         """All notes without incoming links are orphans."""
-        from mcp_notes.server import create_note
-        from tests.tool_calls import check_note_health
+        from tests.tool_calls import check_note_health, create_note
 
         # Create unlinked notes
         await create_note(title="Orphan 1", content="No links to me.")
@@ -448,8 +445,7 @@ class TestOrphanNotes:
     @pytest.mark.asyncio
     async def test_get_orphan_notes_with_linked(self, orphan_notes_dir):
         """Linked notes are not orphans."""
-        from mcp_notes.server import create_note
-        from tests.tool_calls import check_note_health
+        from tests.tool_calls import check_note_health, create_note
 
         # Create a note
         target = await create_note(

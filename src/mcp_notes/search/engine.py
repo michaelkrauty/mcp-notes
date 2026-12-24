@@ -3,11 +3,13 @@
 import asyncio
 import logging
 import re
-from collections.abc import Sequence
-from typing import Literal, cast
+from collections.abc import Callable, Iterable, Sequence
+from datetime import datetime
+from typing import Any, Literal, cast
 from uuid import UUID
 
 from qdrant_client.models import (
+    Condition,
     FieldCondition,
     Filter,
     Fusion,
@@ -28,7 +30,6 @@ from vector_core import (
     EmbeddingClient,
     QdrantStorage,
     generate_collection_name,
-    parse_iso_datetime,
 )
 from vector_core.embeddings.client import CircuitBreakerOpenError
 from vector_core.embeddings.global_vocab import GlobalVocabulary
@@ -40,18 +41,25 @@ from vector_core.storage.hybrid import HybridSearcher
 from vector_core.storage.hybrid import SearchResult as HybridResult
 
 from mcp_notes.indexing.indexer import NOTES_CODEBASE_ID, NoteIndexer
-from mcp_notes.models import SearchResult
+from mcp_notes.models import SearchResults
 from mcp_notes.search.converters import convert_payload
-from mcp_notes.search.filters import (
-    SearchFilters,
-    apply_post_filters,
-    filters_to_qdrant,
-    parse_search_query,
-)
+from mcp_notes.search.filters import SearchFilters, filters_to_qdrant, parse_search_query
 from mcp_notes.settings import settings
 from mcp_notes.storage.filesystem import NoteStore
 
 logger = logging.getLogger(__name__)
+
+
+def _ranked(
+    hits: Iterable[ScoredPoint], key: Callable[[ScoredPoint], Any] = lambda hit: hit.id
+) -> list[ScoredPoint]:
+    """Best first, and by ID where scores are equal, which Qdrant returns in arbitrary order."""
+    return sorted(hits, key=lambda hit: (-hit.score, str(key(hit))))
+
+
+def _source_id(point: ScoredPoint) -> int | str | UUID:
+    marker = fragment_marker(point.payload or {})
+    return marker["parent_id"] if marker else point.id
 
 
 class NoteSearchEngine:
@@ -169,11 +177,11 @@ class NoteSearchEngine:
         limit: int | None = None,
         tags: list[str] | None = None,
         category: str | None = None,
-        after: str | None = None,
-        before: str | None = None,
+        after: datetime | None = None,
+        before: datetime | None = None,
         type_filter: Literal["note", "chunk", "glossary", "fact", "all"] | None = None,
         domain: str | None = None,
-    ) -> list[SearchResult]:
+    ) -> SearchResults:
         """
         Search notes and glossary with hybrid semantic + keyword search.
 
@@ -183,20 +191,21 @@ class NoteSearchEngine:
             limit: Max results (default from settings)
             tags: Additional tag filters
             category: Additional category filter
-            after: Created after date (ISO format)
-            before: Created before date (ISO format)
+            after: Created at or after this time
+            before: Created before this time
             type_filter: Filter by content type - "note", "chunk", "glossary", or "all"
             domain: Filter glossary entries by domain
 
         Returns:
-            List of SearchResult objects
+            The results, and whether they are degraded
         """
         collection, readiness_error = await self._readable_collection()
         limit = limit or settings.search_limit_default
         self._ensure_vocabulary_registered()
 
-        # Parse query filters
-        filters = parse_search_query(query)
+        # Parse query filters, which are about notes and just text in other searches
+        others = type_filter in {"fact", "glossary"}
+        filters = SearchFilters(query=query) if others else parse_search_query(query)
 
         # Merge explicit filters with query filters. Explicit tags and the
         # category are normalized to their stored form (the same as the
@@ -205,10 +214,8 @@ class NoteSearchEngine:
         filters.add_tags(tags)
         if category:
             filters.set_category(category)
-        if after:
-            filters.after = parse_iso_datetime(after)
-        if before:
-            filters.before = parse_iso_datetime(before)
+        filters.after = after or filters.after
+        filters.before = before or filters.before
 
         # If no semantic query, fall back to listing
         if not filters.query.strip():
@@ -217,7 +224,7 @@ class NoteSearchEngine:
             )
 
         # Build Qdrant filters first (shared between hybrid and sparse-only)
-        qdrant_filters = filters_to_qdrant(filters)
+        qdrant_filters = await self._filter_conditions(collection, filters)
         rollup_notes = type_filter == "note" or (mode == "note" and type_filter in {None, "all"})
         group_by = (
             "note_id"
@@ -233,16 +240,20 @@ class NoteSearchEngine:
         if domain:
             qdrant_filters.append(FieldCondition(key="domain", match=MatchValue(value=domain)))
 
-        # Fetch extra results to account for post-filtering (date ranges, exclude_tags)
-        # Use 3x multiplier + buffer to handle cases where many results are filtered
+        # Fuse more candidates than requested, as each ranking misses some of the other's
         fetch_limit = max(limit * 3, limit + 20)
         point_list, degraded = await self._query_hits(
             collection, filters.query, qdrant_filters, fetch_limit, group_by, readiness_error
         )
-        winners = self._select_winners(point_list, filters, limit)
+        winners = [
+            point
+            for point in point_list
+            if convert_payload(point.payload or {}, point.score or 0.0) is not None
+        ][:limit]
         display_payloads = await self._entity_display_payloads(collection, winners)
 
-        results = []
+        results = SearchResults()
+        results.degraded = degraded
         for point in winners:
             payload = point.payload or {}
             content = (
@@ -254,31 +265,35 @@ class NoteSearchEngine:
             if rollup_notes:
                 payload = {**payload, "type": "note"}
             payload = display_payloads.get(point.id, payload)
-            result = convert_payload(payload, point.score or 0.0, highlights, degraded)
+            result = convert_payload(payload, point.score or 0.0, highlights)
             if result is None:
                 continue
             results.append(result)
         return results
 
-    @staticmethod
-    def _select_winners(
-        points: Sequence[ScoredPoint | HybridResult], filters: SearchFilters, limit: int
-    ) -> list[ScoredPoint | HybridResult]:
-        winners = []
-        for point in points:
-            payload = point.payload or {}
-            if payload.get("type", "note") not in {"fact", "glossary"} and not apply_post_filters(
-                [{"payload": payload, "score": point.score}], filters
-            ):
-                continue
-            if convert_payload(payload, point.score or 0.0) is not None:
-                winners.append(point)
-            if len(winners) >= limit:
-                break
-        return winners
+    async def _filter_conditions(self, collection: str, filters: SearchFilters) -> list[Condition]:
+        """What a point must match to be ranked at all.
+
+        Filtering the best matches instead would miss every match that ranks
+        below them.
+        """
+        conditions = filters_to_qdrant(filters)
+        if title := (filters.title_contains or "").lower():
+            summaries = self.storage.scroll_records(
+                collection,
+                [*conditions, FieldCondition(key="type", match=MatchValue(value="note"))],
+                payload_fields=["note_id", "title"],
+            )
+            found = set()
+            async for record in summaries:
+                payload = record.payload or {}
+                if title in payload.get("title", "").lower():
+                    found.add(payload["note_id"])
+            conditions.append(FieldCondition(key="note_id", match=MatchAny(any=sorted(found))))
+        return conditions
 
     @staticmethod
-    def _semantic_type_filters(mode: str, type_filter: str | None) -> list[FieldCondition]:
+    def _semantic_type_filters(mode: str, type_filter: str | None) -> list[Condition]:
         if type_filter is not None and type_filter in {"glossary", "fact", "chunk"}:
             return [FieldCondition(key="type", match=MatchValue(value=type_filter))]
         if type_filter == "note" or mode == "note":
@@ -293,7 +308,7 @@ class NoteSearchEngine:
         self,
         collection: str,
         query: str,
-        conditions: list[FieldCondition],
+        conditions: list[Condition],
         fetch_limit: int,
         group_by: str | None,
         readiness_error: CircuitBreakerOpenError | None,
@@ -331,7 +346,8 @@ class NoteSearchEngine:
                     dense_query=dense_vector,
                     sparse_query=sparse_vector,
                     limit=fetch_limit,
-                    filter_conditions=conditions,
+                    # Declared more narrowly than the Filter that it is put into
+                    filter_conditions=cast(list[FieldCondition], conditions),
                     group_by=group_by,
                 )
             else:
@@ -357,7 +373,7 @@ class NoteSearchEngine:
                     query=FusionQuery(fusion=Fusion.RRF),
                     limit=fetch_limit,
                 )
-                point_list = points.points
+                point_list = _ranked(points.points)
         except CircuitBreakerOpenError as e:
             # Embedding service unavailable - fall back to sparse-only search
             logger.warning(
@@ -381,7 +397,11 @@ class NoteSearchEngine:
                     limit=fetch_limit,
                     query_filter=query_filter,
                 )
-                point_list = [hit for group in grouped_response.groups for hit in group.hits]
+                # Like the hybrid search, which orders groups with equal scores by their own ID
+                groups = sorted(
+                    grouped_response.groups, key=lambda group: (-group.hits[0].score, str(group.id))
+                )
+                point_list = [hit for group in groups for hit in group.hits]
             else:
                 points = await client.query_points(
                     collection,
@@ -393,14 +413,14 @@ class NoteSearchEngine:
                     limit=fetch_limit,
                     query_filter=query_filter,
                 )
-                point_list = points.points
+                point_list = _ranked(points.points)
 
         return point_list, degraded
 
     async def _source_query_hits(
         self,
         collection: str,
-        conditions: list[FieldCondition],
+        conditions: list[Condition],
         sparse_vector: SparseVector,
         dense_vector: list[float] | None,
         limit: int,
@@ -431,7 +451,7 @@ class NoteSearchEngine:
                 ),
             )
             hits = [hit for group in grouped.groups for hit in group.hits]
-            return sorted([*hits, *legacy.points], key=lambda hit: hit.score, reverse=True)[:limit]
+            return _ranked([*hits, *legacy.points], key=_source_id)[:limit]
 
         queries = []
         if dense_vector is not None:
@@ -444,16 +464,12 @@ class NoteSearchEngine:
         )
         ranked = await asyncio.gather(*queries)
 
-        def source_id(point: ScoredPoint) -> int | str | UUID:
-            marker = fragment_marker(point.payload or {})
-            return marker["parent_id"] if marker else point.id
-
         if dense_vector is None:
             return [
                 HybridResult(id=cast(int | str, hit.id), score=hit.score, payload=hit.payload or {})
                 for hit in ranked[0]
             ]
-        fused = reciprocal_rank_fusion(ranked, key=source_id, limit=limit)
+        fused = reciprocal_rank_fusion(ranked, key=_source_id, limit=limit)
         return [
             HybridResult(
                 id=cast(int | str, result.item.id),
@@ -536,10 +552,10 @@ class NoteSearchEngine:
         domain: str | None = None,
         *,
         collection: str | None = None,
-    ) -> list[SearchResult]:
+    ) -> SearchResults:
         """Search using filters only (no semantic query)."""
         collection = collection or (await self._readable_collection())[0]
-        qdrant_filters = filters_to_qdrant(filters)
+        qdrant_filters = await self._filter_conditions(collection, filters)
 
         # Add type filter
         if type_filter == "glossary":
@@ -559,9 +575,6 @@ class NoteSearchEngine:
         if domain:
             qdrant_filters.append(FieldCondition(key="domain", match=MatchValue(value=domain)))
 
-        # Fetch extra results to account for post-filtering
-        fetch_limit = max(limit * 3, limit + 20)
-
         points = await self.storage.scroll_points(
             collection,
             filter_conditions=[
@@ -572,30 +585,16 @@ class NoteSearchEngine:
                     ]
                 ),
             ],
-            limit=fetch_limit,
+            limit=limit,
+            max_results=limit,
         )
 
-        # Apply post-filters and convert
-        results = []
+        # Convert using unified converter (score=1.0 for filter-only matches)
+        results = SearchResults()
         for payload in points:
-            point_type = payload.get("type", "note")
-
-            # Apply post-filters only for notes (glossary/fact use domain filter)
-            if point_type not in ("glossary", "fact"):
-                result_dict = {"payload": payload}
-                if not apply_post_filters([result_dict], filters):
-                    continue
-
-            # Convert using unified converter (score=1.0 for filter-only matches)
             result = convert_payload(payload, score=1.0)
-            if result is None:
-                continue
-
-            results.append(result)
-
-            if len(results) >= limit:
-                break
-
+            if result is not None:
+                results.append(result)
         return results
 
     def _extract_highlights(self, content: str, query: str, max_highlights: int = 3) -> list[str]:
@@ -650,7 +649,7 @@ class NoteSearchEngine:
         self,
         note_id: UUID,
         limit: int = 5,
-    ) -> list[SearchResult]:
+    ) -> SearchResults:
         """
         Find notes similar to a given note.
 
@@ -719,9 +718,11 @@ class NoteSearchEngine:
                                 best[group.id] = (hit.id, hit.score)
             if offset is None:
                 break
-        winners = sorted(best.values(), key=lambda hit: hit[1], reverse=True)[:limit]
+        ranked = sorted(best.items(), key=lambda item: (-item[1][1], str(item[0])))
+        winners = [hit for _, hit in ranked[:limit]]
+        results = SearchResults()
         if not winners:
-            return []
+            return results
         records = await client.retrieve(
             collection,
             ids=[point_id for point_id, _ in winners],
@@ -729,7 +730,6 @@ class NoteSearchEngine:
             with_vectors=False,
         )
         payloads = {record.id: record.payload or {} for record in records}
-        results = []
         for point_id, score in winners:
             result = convert_payload({**payloads.get(point_id, {}), "type": "note"}, score)
             if result is not None:

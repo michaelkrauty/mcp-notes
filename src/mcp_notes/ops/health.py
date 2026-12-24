@@ -10,6 +10,7 @@ Operations:
 from typing import Any
 
 from vector_core import list_embedding_generations
+from vector_core.errors import EmbeddingServiceError
 
 from mcp_notes.ops._deps import DEFAULT_DEPS, Deps
 from mcp_notes.ops._mutation import collection_mutation, prepare_collection_mutation
@@ -20,19 +21,35 @@ MAX_ORPHAN_DETAILS = 20
 
 @collection_mutation
 async def index_notes(force: bool = False, *, deps: Deps = DEFAULT_DEPS) -> dict:
-    """Index notes, facts and glossary entries, incrementally unless forced."""
+    """Index notes, facts and glossary entries, incrementally unless forced.
+
+    ``indexed`` counts the facts and entries that this call indexed, so 0 means
+    that all of them were up to date. If the embedding service becomes
+    unavailable, what comes after that is None.
+    """
     # Hold one lock across all three passes so they target the same generation.
     await prepare_collection_mutation(deps.mutation_indexer)
     notes = await (await deps.get_indexer()).index_all(force=force)
-    facts = await (await deps.get_fact_indexer()).index_all(force=force)
-    entries = await (await deps.get_glossary_indexer()).index_all(force=force)
-    return {
+    result: dict[str, Any] = {
         "notes": notes.model_dump(mode="json"),
-        "facts": facts,
-        "glossary": {"indexed": entries},
-        # The fact indexer skips failed facts; only a full pass can count them.
-        "index_healthy": notes.index_healthy and (not force or facts["indexed"] == facts["total"]),
+        "facts": None,
+        "glossary": None,
+        "index_healthy": notes.index_healthy,
     }
+    if notes.error is not None:
+        return result
+
+    facts = await (await deps.get_fact_indexer()).index_all(force=force)
+    result["facts"] = facts
+    glossary: dict[str, Any] = {"total": deps.get_glossary_store().count()}
+    result["glossary"] = glossary
+    try:
+        glossary["indexed"] = await (await deps.get_glossary_indexer()).index_all(force=force)
+    except EmbeddingServiceError as e:
+        glossary["error"] = str(e)
+    if facts.get("failed") or "error" in glossary:
+        result["index_healthy"] = False
+    return result
 
 
 async def check_note_health(*, deps: Deps = DEFAULT_DEPS) -> dict:

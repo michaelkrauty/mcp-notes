@@ -1,6 +1,5 @@
 """Tests for facts indexer."""
 
-from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -131,7 +130,6 @@ class TestFactIndexerIntegration:
     @pytest.fixture
     async def integration_indexer(self, tmp_path, temp_fact_store):
         """Create FactIndexer for integration tests."""
-        import asyncio
         from vector_core import EmbeddingClient, QdrantStorage
         from vector_core.embeddings.global_vocab import GlobalVocabulary
 
@@ -168,7 +166,7 @@ class TestFactIndexerIntegration:
     async def test_index_single_fact(self, integration_indexer, temp_fact_store):
         """Index single fact."""
         # Add a fact
-        fact = temp_fact_store.create(
+        temp_fact_store.create(
             subject="John",
             subject_type="person",
             predicate="knows",

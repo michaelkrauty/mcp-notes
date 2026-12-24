@@ -4,7 +4,7 @@ import json
 import logging
 import os
 import threading
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from uuid import UUID
 
@@ -368,41 +368,6 @@ class UUIDIndex:
             rel_path = self._index.get(key)
         return rel_path
 
-    def _find_uuid(self, rel_path: str) -> UUID | None:
-        for uuid_str, stored_path in self._index.items():
-            if stored_path == rel_path:
-                try:
-                    return UUID(uuid_str)
-                except ValueError:
-                    return None
-        return None
-
-    def get_uuid(self, path: Path) -> UUID | None:
-        """
-        Reverse lookup: get UUID from path.
-
-        A miss re-reads the index file if another process has written it.
-
-        Args:
-            path: Full or relative path to note file
-
-        Returns:
-            Note UUID, or None if not found
-        """
-        # Normalize to relative path
-        try:
-            if path.is_absolute():
-                rel_path = str(path.relative_to(self.notes_dir))
-            else:
-                rel_path = str(path)
-        except ValueError:
-            return None
-
-        found = self._find_uuid(rel_path)
-        if found is None and self._reload_if_changed():
-            found = self._find_uuid(rel_path)
-        return found
-
     def add(self, note_id: UUID, path: Path) -> None:
         """
         Add or update a UUID-to-path mapping and persist it (thread- and process-safe).
@@ -411,13 +376,18 @@ class UUIDIndex:
             note_id: Note UUID
             path: Full path to note file
         """
-        try:
-            rel_path = path.relative_to(self.notes_dir)
-        except ValueError:
-            logger.error(f"Path {path} is not within notes_dir {self.notes_dir}")
-            return
+        self.add_all({note_id: path})
 
-        self._commit([(str(note_id), str(rel_path))])
+    def add_all(self, paths: Mapping[UUID, Path]) -> None:
+        """Add or update several mappings like add(), but in a single transaction."""
+        changes: list[_Change] = []
+        for note_id, path in paths.items():
+            try:
+                changes.append((str(note_id), str(path.relative_to(self.notes_dir))))
+            except ValueError:
+                logger.error(f"Path {path} is not within notes_dir {self.notes_dir}")
+        if changes:
+            self._commit(changes)
 
     def remove(self, note_id: UUID) -> None:
         """
@@ -449,16 +419,6 @@ class UUIDIndex:
     def count(self) -> int:
         """Return number of indexed notes."""
         return len(self._index)
-
-    def all_uuids(self) -> list[UUID]:
-        """Return all indexed UUIDs."""
-        result = []
-        for uuid_str in self._index:
-            try:
-                result.append(UUID(uuid_str))
-            except ValueError:
-                continue
-        return result
 
     def ensure_loaded(self) -> None:
         """Ensure index is loaded, rebuilding if empty or missing (thread-safe)."""

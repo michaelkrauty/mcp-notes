@@ -111,7 +111,7 @@ async def test_filtered_tail_fragments_preserve_distinct_entities_and_display_fi
             heavy_id: entity_type,
             other_id: other_type,
         }
-        assert all(result.degraded == degraded for result in results)
+        assert results.degraded == degraded
         heavy = next(result for result in results if result.note.id == heavy_id)
         assert any("TAIL_MARKER" in highlight for highlight in heavy.highlights)
         if entity_type == "fact":
@@ -191,7 +191,7 @@ async def test_mixed_markerless_legacy_entities_survive_sparse_fallback(isolated
     results = await engine.search("TAIL_MARKER", mode="both", type_filter="all", limit=2)
     assert len(results) == 2
     assert {result.note.id: result.result_type for result in results} == expected
-    assert all(result.degraded for result in results)
+    assert results.degraded
     assert all("Complete canonical" in result.note.excerpt for result in results)
     assert all(any("TAIL_MARKER" in text for text in result.highlights) for result in results)
     client.retrieve.assert_not_awaited()
@@ -250,7 +250,7 @@ async def test_default_search_groups_summary_fragments_without_starving_distinct
         (legacy_id, "note"),
         (legacy_id, "chunk"),
     }
-    assert all(result.degraded == degraded for result in results)
+    assert results.degraded == degraded
     assert all(any("TAIL_MARKER" in text for text in result.highlights) for result in results)
 
 

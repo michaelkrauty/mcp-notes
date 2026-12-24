@@ -7,9 +7,10 @@ fresh registration of the stored corpus would put it.
 """
 
 import asyncio
+import re
 import sqlite3
 from collections import Counter
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -17,6 +18,8 @@ from qdrant_client import AsyncQdrantClient
 from qdrant_client.models import FieldCondition, Filter, MatchValue
 from vector_core import EmbeddingClient, QdrantStorage, generate_point_id
 from vector_core.embeddings.global_vocab import GlobalVocabulary
+from vector_core.embeddings.tokenization import DEFAULT_STOP_TOKENS
+from vector_core.errors import CircuitBreakerOpenError, EmbeddingUnavailableError
 from vector_core.settings import settings as vector_settings
 from vector_core.storage.embedding_fragments import is_derived_fragment
 from vector_core.storage.embedding_sources import stored_embedding_text
@@ -26,6 +29,7 @@ from mcp_notes.indexing.chunker import chunk_note, generate_note_summary
 from mcp_notes.indexing.indexer import NOTES_CODEBASE_ID, NoteIndexer
 from mcp_notes.indexing.migration import ensure_notes_collection
 from mcp_notes.search.engine import NoteSearchEngine
+from mcp_notes.services.note_service import NoteService
 from mcp_notes.settings import settings
 from mcp_notes.storage.filesystem import NoteStore
 from mcp_notes.storage.parser import parse_note
@@ -450,7 +454,7 @@ async def test_index_all_registers_failed_new_note_as_stored(
     good = store.create("Good", paragraphs("good", 2))
     bad = store.create("Bad", paragraphs("bad", 3))
     if force:
-        # A force pass clears both groups before rewriting them.
+        # A force pass deletes each group right before rewriting it.
         await indexer.index_note(good.id)
         await indexer.index_note(bad.id)
     original = fail_note_writes(monkeypatch, bad.id, stage)
@@ -500,10 +504,6 @@ async def test_index_all_unreadable_note_without_points_is_assumed_to_store_noth
     indexer, vocab = notes_vocab
     good = indexer.note_store.create("Good", paragraphs("good", 2))
     bad = indexer.note_store.create("Bad", paragraphs("bad", 3))
-    if force:
-        # New, or cleared by the force pass: either way it had no points.
-        await indexer.index_note(good.id)
-        await indexer.index_note(bad.id)
     fail_note_writes(monkeypatch, bad.id, "nothing")
     monkeypatch.setattr(
         indexer, "_indexed_token_sets", AsyncMock(side_effect=RuntimeError("injected read"))
@@ -516,8 +516,9 @@ async def test_index_all_unreadable_note_without_points_is_assumed_to_store_noth
     assert vocab._get_doc_freq().get("badalpha", 0) == 0
 
 
+@pytest.mark.parametrize("force", [False, True])
 async def test_index_all_unreadable_existing_note_keeps_its_registration(
-    notes_vocab, monkeypatch, caplog
+    notes_vocab, monkeypatch, caplog, force
 ):
     indexer, vocab = notes_vocab
     good = indexer.note_store.create("Good", paragraphs("good", 2))
@@ -530,7 +531,7 @@ async def test_index_all_unreadable_existing_note_keeps_its_registration(
         indexer, "_indexed_token_sets", AsyncMock(side_effect=RuntimeError("injected read"))
     )
 
-    await indexer.index_all()
+    await indexer.index_all(force=force)
 
     # Its old sets are unknown, so nothing is retired in their place.
     assert "stays as registered" in caplog.text
@@ -722,3 +723,171 @@ async def test_generation_published_by_a_search_is_registered_once(migrating, mo
     stored = await owned_stored_token_sets(replacement, note)
     assert contribution(vocab) == registration(stored)
     assert vocab._get_doc_freq()["migratedterm"] == 1
+
+
+# Release 1.x of vector-core split names differently: MAX_RETRIES became "ma"
+# and "retries" and kept no whole name. Notes that it indexed stay as they are
+# until they change, so they are counted with the tokens their points hold.
+
+NAMES = "MAX_RETRIES bounds getUserData on the RTX3090, unlike LLMs"
+
+
+def former_tokenize(text):
+    """How release 1.x split a text."""
+    parts = [
+        part.lower()
+        for name in re.findall(r"[a-zA-Z_][a-zA-Z0-9_]*", text)
+        for part in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z]|$)", name) or name.split("_")
+    ]
+    return [part for part in parts if len(part) > 1 and part not in DEFAULT_STOP_TOKENS]
+
+
+@pytest.fixture
+async def upgraded(notes_vocab, monkeypatch):
+    """Two notes that release 1.x indexed, seen by this one."""
+    indexer, vocab = notes_vocab
+    with monkeypatch.context() as patch:
+        patch.setattr(vocab, "tokenize", former_tokenize)
+        notes = [indexer.note_store.create(title, NAMES) for title in ("First", "Second")]
+        for note in notes:
+            await indexer.index_note(note.id)
+        former = contribution(vocab)
+    assert former[1]["ma"] == 4 and "max_retries" not in former[1]
+    return indexer, vocab, notes, former
+
+
+def point_texts(indexer, note_id):
+    """The text of each canonical point of a note."""
+    parsed = parse_note(indexer.note_store.read(note_id).content)
+    chunks = chunk_note(parsed, indexer.embedder)
+    return [generate_note_summary(parsed), *(chunk.content for chunk in chunks)]
+
+
+def average_length(vocab):
+    count, doc_freq = contribution(vocab)
+    return sum(doc_freq.values()) / count
+
+
+async def test_former_tokens_are_retired_by_an_edit_and_a_deletion(upgraded):
+    indexer, vocab, (first, second), former = upgraded
+    indexer.note_store.update(first.id, content=NAMES + " again")
+    await indexer.index_note(first.id)
+    current = [set(vocab.tokenize(text)) for text in point_texts(indexer, first.id)]
+    old = [set(former_tokenize(text)) for text in point_texts(indexer, second.id)]
+    assert contribution(vocab) == registration([*current, *old])
+    assert vocab.average_length == pytest.approx(average_length(vocab))
+
+    for note in (first, second):
+        await indexer.delete_note_index(note.id)
+    assert contribution(vocab) == (0, {})
+    assert vocab.average_length == 0
+
+
+async def test_index_all_counts_an_unchanged_note_as_it_was_indexed(upgraded):
+    indexer, vocab, (first, second), former = upgraded
+    embedded = indexer.embedder._embed_prepared_batch.await_count
+    assert (await indexer.index_all()).index_healthy
+    # Nothing was indexed again, so nothing is counted differently.
+    assert indexer.embedder._embed_prepared_batch.await_count == embedded
+    assert contribution(vocab) == former
+    assert vocab.average_length == pytest.approx(average_length(vocab))
+
+    # A rebuild gives every note its current tokens and leaves no other behind.
+    assert (await indexer.index_all(force=True)).index_healthy
+    assert contribution(vocab) == registration(source_token_sets(indexer))
+    assert contribution(vocab)[1]["max_retries"] == 4
+    assert "ma" not in contribution(vocab)[1]
+    for note in (first, second):
+        await indexer.delete_note_index(note.id)
+    assert contribution(vocab) == (0, {})
+
+
+async def test_index_all_restores_keywords_of_a_deleted_vocabulary(
+    notes_vocab, tmp_path, monkeypatch
+):
+    """The vocabulary is in the cache directory, which may be deleted any time."""
+    indexer, _ = notes_vocab
+    for title in ("First", "Second"):
+        indexer.note_store.create(title, paragraphs(title.lower(), 2))
+    # Nothing to find by keyword, which is no reason to index it every time
+    indexer.note_store.create("\u6f22\u5b57", "\u6f22\u5b57\u304b\u306a")
+    await indexer.index_all()
+    vocab = GlobalVocabulary(db_path=tmp_path / "new-vocabulary.db")
+    vocab.register_codebase("other", [{"unrelated", "words", "take", "the", "first", "indices"}])
+    indexer._global_vocab = vocab
+    write = indexer_module.upsert_fragment_group
+    written = set()
+
+    async def recording(storage, collection, points):
+        written.add(points[0].payload["title"])
+        await write(storage, collection, points)
+
+    monkeypatch.setattr(indexer_module, "upsert_fragment_group", recording)
+    assert (await indexer.index_all()).index_healthy
+    assert written == {"First", "Second"}
+    written.clear()
+    await indexer.index_all()
+    assert written == set()
+    assert vocab.get_codebase_doc_count(NOTES_CODEBASE_ID) == len(source_token_sets(indexer))
+    engine = NoteSearchEngine(indexer.note_store, indexer.storage, indexer.embedder, vocab)
+    indexer.embedder.embed_single_cached = AsyncMock(
+        side_effect=CircuitBreakerOpenError("http://isolated.invalid", 1)
+    )
+    results = await engine.search("firstalpha")
+    assert results.degraded and {result.note.title for result in results} == {"First"}
+    vocab.close()
+
+
+# Bulk indexing waits minutes for an unavailable embedding service. It does so
+# once, and an index that a forced pass was about to replace stays as it was.
+
+
+@pytest.mark.parametrize("force", [False, True])
+async def test_outage_ends_the_pass_and_costs_no_points(notes_vocab, force, caplog):
+    indexer, vocab = notes_vocab
+    notes = [indexer.note_store.create(f"Note {i}", paragraphs(f"old{i}", 2)) for i in range(3)]
+    for _ in range(2):  # The second pass marks the fragments with their directory.
+        await indexer.index_all()
+    before, points = contribution(vocab), await stored_payloads(indexer)
+    for note in notes:
+        indexer.note_store.update(note.id, content=paragraphs("new", 2))
+    outage = EmbeddingUnavailableError("http://isolated.invalid", 60, "service unavailable")
+    embed_all = indexer.embedder.embed_all
+    indexer.embedder.embed_all = AsyncMock(side_effect=outage)
+
+    status = await indexer.index_all(force=force)
+
+    assert (status.index_healthy, status.indexed_notes) == (False, 0)
+    assert status.error == "service unavailable"
+    indexer.embedder.embed_all.assert_awaited_once()
+    assert "leaving out 2 more notes" in caplog.text
+    assert await stored_payloads(indexer) == points
+    assert contribution(vocab) == before
+
+    indexer.embedder.embed_all = embed_all
+    status = await indexer.index_all()
+    assert status.index_healthy and status.error is None
+    assert contribution(vocab) == registration(source_token_sets(indexer))
+
+
+async def test_only_a_single_write_has_its_own_retry_budget(notes_vocab):
+    indexer, _ = notes_vocab
+    note = indexer.note_store.create("Subject", paragraphs("first", 2))
+    indexer.embedder.embed_all = AsyncMock(wraps=indexer.embedder.embed_all)
+
+    async def budgets(operation):
+        indexer.embedder.embed_all.reset_mock()
+        await operation
+        return [call.kwargs.get("retry_timeout") for call in embed_all.await_args_list]
+
+    embed_all = indexer.embedder.embed_all
+    # The chunks and the summary are embedded separately.
+    assert await budgets(indexer.index_note(note.id, retry_timeout=7)) == [7, 7]
+    assert await budgets(indexer.index_all(force=True)) == [None, None]
+    assert await budgets(indexer.index_all(force=True, retry_timeout=7)) == [7, 7]
+
+    service = NoteService(indexer.note_store, Mock(), indexer, Mock())
+    embed_all.reset_mock()
+    await service.create("Title", "Content")
+    expected = settings.interactive_retry_timeout
+    assert [c.kwargs["retry_timeout"] for c in embed_all.await_args_list] == [expected] * 2

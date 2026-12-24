@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
+from mcp_notes.settings import settings
 from mcp_notes.storage.filesystem import Note, NoteNotFoundError
 
 if TYPE_CHECKING:
@@ -75,11 +76,6 @@ class NoteService:
         self._indexer = indexer
         self._integrity = integrity
 
-    @property
-    def store(self) -> NoteStore:
-        """Access underlying NoteStore."""
-        return self._store
-
     async def create(
         self,
         title: str,
@@ -119,25 +115,6 @@ class NoteService:
         await self._safe_index(note.id)
 
         return NoteOperationResult(success=True, note=note)
-
-    async def read(self, note_id: UUID) -> NoteOperationResult:
-        """Read a note by UUID.
-
-        Args:
-            note_id: Note UUID
-
-        Returns:
-            NoteOperationResult with note or error
-        """
-        try:
-            note = self._store.read(note_id)
-            return NoteOperationResult(success=True, note=note)
-        except NoteNotFoundError:
-            return NoteOperationResult(
-                success=False,
-                error_code="note_not_found",
-                error_message=f"Note not found: {note_id}",
-            )
 
     async def update(
         self,
@@ -262,7 +239,9 @@ class NoteService:
     async def _safe_index(self, note_id: UUID) -> None:
         """Index note, logging errors but not failing operation."""
         try:
-            await self._indexer.index_note(note_id)
+            await self._indexer.index_note(
+                note_id, retry_timeout=settings.interactive_retry_timeout
+            )
         except Exception as e:
             logger.warning(f"Failed to index note {note_id}: {e}")
 

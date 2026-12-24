@@ -123,7 +123,9 @@ class TestSerializeNotePropertyBased:
     @given(
         st.text(min_size=1, max_size=100),  # title
         st.text(max_size=1000),  # body
-        st.lists(st.text(min_size=1, max_size=30, alphabet=string.ascii_lowercase + "-"), max_size=10),  # tags
+        st.lists(  # tags
+            st.text(min_size=1, max_size=30, alphabet=string.ascii_lowercase + "-"), max_size=10
+        ),
     )
     @settings(max_examples=100)
     def test_serialize_with_tags(self, title: str, body: str, tags: list[str]) -> None:

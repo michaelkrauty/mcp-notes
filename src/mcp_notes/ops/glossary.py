@@ -12,14 +12,18 @@ Operations:
 """
 
 import logging
+from functools import partial
 from uuid import UUID
 
 from vector_core import UNSET, UnsetType, is_set, validate_limit
+from vector_core.cli_utils import make_list_envelope
 from vector_core.errors import ErrorCode, error_response
 from vector_core.glossary import GlossaryNotFoundError, TermExistsError
 
 from mcp_notes.ops._deps import DEFAULT_DEPS, Deps
 from mcp_notes.ops._mutation import collection_mutation, prepare_collection_mutation
+from mcp_notes.ops.search import search_records
+from mcp_notes.settings import settings
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +62,7 @@ def _validate_update_inputs(
     term: str | None,
     expansion: str | None,
     definition: str | None,
+    domain: str | None | UnsetType,
     aliases: list[str] | None | UnsetType,
 ) -> dict | None:
     """Validate update_glossary_entry inputs; return an error dict or None.
@@ -67,6 +72,8 @@ def _validate_update_inputs(
     None/[] for "clear", which are valid and stay untouched.
     """
     fields = ((term, "term"), (expansion, "expansion"), (definition, "definition"))
+    if all(value is None for value, _ in fields) and not (is_set(domain) or is_set(aliases)):
+        return error_response(ErrorCode.INVALID_INPUT, "Provide at least one field to change")
     for value, field in fields:
         if value is not None:
             err = _require_text(value, field)
@@ -120,7 +127,7 @@ async def add_glossary_entry(
         # Index for search
         try:
             indexer = await deps.get_glossary_indexer()
-            await indexer.index_entry(entry.id)
+            await indexer.index_entry(entry.id, retry_timeout=settings.interactive_retry_timeout)
         except Exception as e:
             logger.warning(f"Failed to index glossary entry: {e}")
 
@@ -146,24 +153,13 @@ async def search_glossary(
     limit: int = 10,
     *,
     deps: Deps = DEFAULT_DEPS,
-) -> list[dict] | dict:
+) -> dict:
     """Semantic search for glossary entries."""
-    try:
-        search = await deps.get_search()
-        limit = validate_limit(limit, default=10, maximum=100)
-
-        # Search with glossary type filter
-        results = await search.search(
-            query=query,
-            limit=limit,
-            type_filter="glossary",
-            domain=domain,
-        )
-
-        return [r.model_dump(mode="json") for r in results]
-    except Exception as e:
-        logger.warning(f"Glossary search failed: {e}")
-        return error_response(ErrorCode.SERVICE_UNAVAILABLE, f"Search unavailable: {e}")
+    engine = await deps.get_search()
+    find = partial(engine.search, query=query, type_filter="glossary", domain=domain)
+    read = deps.get_glossary_store().read
+    limit = validate_limit(limit, default=10, maximum=100)
+    return await search_records(find, read, GlossaryNotFoundError, limit)
 
 
 async def list_glossary(
@@ -171,13 +167,13 @@ async def list_glossary(
     limit: int = 50,
     *,
     deps: Deps = DEFAULT_DEPS,
-) -> list[dict]:
+) -> dict:
     """List all glossary entries with optional domain filter."""
-    store = deps.get_glossary_store()
     limit = validate_limit(limit, default=50)
-
-    summaries = store.list_all(domain=domain, limit=limit)
-    return [s.to_dict() for s in summaries]
+    summaries = deps.get_glossary_store().list_all(domain=domain, limit=limit + 1)
+    return make_list_envelope(
+        [s.to_dict() for s in summaries[:limit]], truncated=len(summaries) > limit
+    )
 
 
 @collection_mutation
@@ -193,7 +189,7 @@ async def update_glossary_entry(
 ) -> dict:
     """Update an existing glossary entry. Only provided fields are updated."""
     # Validate provided fields before touching the store.
-    err = _validate_update_inputs(term, expansion, definition, aliases)
+    err = _validate_update_inputs(term, expansion, definition, domain, aliases)
     if err:
         return err
     term = term.strip() if term is not None else None
@@ -235,7 +231,7 @@ async def update_glossary_entry(
         # Re-index
         try:
             indexer = await deps.get_glossary_indexer()
-            await indexer.index_entry(updated.id)
+            await indexer.index_entry(updated.id, retry_timeout=settings.interactive_retry_timeout)
         except Exception as e:
             logger.warning(f"Failed to re-index glossary entry: {e}")
 
@@ -301,7 +297,7 @@ async def query_glossary(
     limit: int = 20,
     *,
     deps: Deps = DEFAULT_DEPS,
-) -> list[dict] | dict:
+) -> dict:
     """Look up an exact term, search by meaning, or list entries."""
     if term is not None:
         if query is not None or domain is not None:

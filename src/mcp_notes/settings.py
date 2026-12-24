@@ -3,9 +3,9 @@
 from pathlib import Path
 from typing import ClassVar
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from vector_core.settings import VectorCoreSettingsMixin
-from vector_core.settings import settings as vector_settings
 
 
 class NotesSettings(VectorCoreSettingsMixin, BaseSettings):
@@ -28,7 +28,7 @@ class NotesSettings(VectorCoreSettingsMixin, BaseSettings):
     git_user_email: str = "notes@localhost"
 
     # Search defaults
-    search_limit_default: int = 10
+    search_limit_default: int = Field(default=10, ge=1, le=100)
     excerpt_length: int = 200
 
     # Indexing
@@ -47,11 +47,14 @@ class NotesSettings(VectorCoreSettingsMixin, BaseSettings):
     # Collection name prefix for Qdrant
     collection_prefix: str = "notes"
 
-    # Derived paths (not in vector-core mixin)
     @property
-    def facts_db_path(self) -> Path:
-        """Path to facts database (shared across MCP servers for verification)."""
-        return vector_settings.shared_data_dir / "facts.db"
+    def interactive_retry_timeout(self) -> float:
+        """Seconds to keep retrying the embedding request of a change someone waits for.
+
+        The change holds the collection lock meanwhile. Bulk indexing uses the
+        whole embedding_document_retry_timeout_seconds instead.
+        """
+        return min(30.0, float(self.embedding_document_retry_timeout_seconds))
 
 
 settings = NotesSettings()

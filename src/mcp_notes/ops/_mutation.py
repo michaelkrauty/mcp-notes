@@ -1,15 +1,20 @@
 """Coordinate source mutations with embedding-generation migration."""
 
+from __future__ import annotations
+
 import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import wraps
+from typing import TYPE_CHECKING
 
-from mcp_notes.indexing.indexer import NoteIndexer
-from mcp_notes.models import NoteSummary
 from mcp_notes.singletons import get_indexer
+
+if TYPE_CHECKING:
+    from mcp_notes.indexing.indexer import NoteIndexer
+    from mcp_notes.models import NoteSummary
 
 
 @dataclass

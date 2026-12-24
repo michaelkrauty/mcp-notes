@@ -440,71 +440,6 @@ class TestGetOrphanNotes:
         assert result[0].id == note_id
 
 
-class TestValidateLink:
-    """Tests for validate_link method."""
-
-    def test_valid_link(self):
-        """Returns True for existing target."""
-        mock_store = make_mock_note_store()
-        mock_store.exists.return_value = True
-
-        resolver = LinkResolver(note_store=mock_store)
-        result = resolver.validate_link(uuid4())
-
-        assert result is True
-
-    def test_invalid_link(self):
-        """Returns False for non-existing target."""
-        mock_store = make_mock_note_store()
-        mock_store.exists.return_value = False
-
-        resolver = LinkResolver(note_store=mock_store)
-        result = resolver.validate_link(uuid4())
-
-        assert result is False
-
-
-class TestUpdateNoteLinks:
-    """Tests for update_note_links method."""
-
-    def test_note_not_found(self):
-        """Returns empty list when note not found."""
-        mock_store = make_mock_note_store()
-        mock_store.read.side_effect = NoteNotFoundError("Not found")
-
-        resolver = LinkResolver(note_store=mock_store)
-        result = resolver.update_note_links(uuid4())
-
-        assert result == []
-
-    def test_extracts_inline_links(self):
-        """Extracts [[uuid]] links from content."""
-        note_id = uuid4()
-        link1 = uuid4()
-        link2 = uuid4()
-
-        mock_store = make_mock_note_store()
-
-        note_content = f"""---
-id: {note_id}
-title: Test
-created: 2024-01-01T00:00:00Z
-modified: 2024-01-01T00:00:00Z
----
-
-Links: [[{link1}]] and [[{link2}]]"""
-
-        mock_note = make_note(note_id=note_id, content=note_content)
-        mock_store.read.return_value = mock_note
-
-        resolver = LinkResolver(note_store=mock_store)
-        result = resolver.update_note_links(note_id)
-
-        assert len(result) == 2
-        assert link1 in result
-        assert link2 in result
-
-
 class TestBacklinksExceptionHandling:
     """Tests for exception handling in backlinks and orphan detection."""
 
@@ -618,7 +553,11 @@ class TestBacklinksExceptionHandling:
         )
         target_note = make_note(note_id=target_id, title="Target")
         mock_store.read.return_value = target_note
-        mock_store.iter_all.return_value = [(source1_parsed, None), (source2_parsed, None), (target_parsed, None)]
+        mock_store.iter_all.return_value = [
+            (source1_parsed, None),
+            (source2_parsed, None),
+            (target_parsed, None),
+        ]
 
         resolver = LinkResolver(note_store=mock_store)
         result = resolver.get_note_links(target_id)

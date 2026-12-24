@@ -20,7 +20,7 @@ async def test_add_fact_is_immediately_semantically_searchable(tmp_notes_dir):
 
     results = await search_facts(query="Zorblax Quasarfruit")
 
-    assert created["id"] in {result["fact_id"] for result in results}
+    assert created["id"] in {result["id"] for result in results}
 
 
 @pytest.mark.asyncio
@@ -35,4 +35,4 @@ async def test_add_facts_batch_indexes_every_created_fact(tmp_notes_dir):
     assert result["added"] == 2
     for query in ("Velmora Asterdeep", "Kintara Brindleforge"):
         matches = await search_facts(query=query)
-        assert any(query.split()[0] in match["title"] for match in matches)
+        assert any(match["subject"] == query.split()[0] for match in matches)

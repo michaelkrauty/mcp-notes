@@ -1,8 +1,10 @@
-"""Tests for mcp-notes CLI entry point."""
+"""Tests for the mcp-notes server entry point."""
 
 # ruff: noqa: PLC0415
 
 import asyncio
+import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -17,7 +19,7 @@ class TestStartup:
     @pytest.mark.asyncio
     async def test_startup_auto_index_enabled(self, tmp_notes_dir, monkeypatch):
         """Startup auto-indexes when enabled."""
-        from mcp_notes import __main__ as main_module
+        from mcp_notes import server as main_module
         from mcp_notes.settings import settings
 
         # Enable auto-index
@@ -36,7 +38,7 @@ class TestStartup:
     @pytest.mark.asyncio
     async def test_startup_auto_index_disabled(self, tmp_notes_dir, monkeypatch):
         """Startup skips indexing when disabled."""
-        from mcp_notes import __main__ as main_module
+        from mcp_notes import server as main_module
         from mcp_notes.settings import settings
 
         # Disable auto-index
@@ -51,7 +53,7 @@ class TestStartup:
     @pytest.mark.asyncio
     async def test_startup_handles_index_error(self, tmp_notes_dir, monkeypatch):
         """Startup handles indexing errors gracefully."""
-        from mcp_notes import __main__ as main_module
+        from mcp_notes import server as main_module
         from mcp_notes.settings import settings
 
         # Enable auto-index
@@ -67,12 +69,50 @@ class TestStartup:
         await main_module.startup()
 
 
+@pytest.mark.parametrize("option", ["--version", "--help"])
+def test_entry_point_answers_options_without_the_server(option):
+    """These used to start the server and index the notes."""
+    code = """
+import sys
+from mcp_notes.__main__ import main
+try:
+    main()
+finally:
+    assert not {"mcp", "mcp_notes.server", "mcp_notes.settings"}.intersection(sys.modules)
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", code, option],
+        check=True,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+    )
+    assert ("mcp-notes 3" if option == "--version" else "usage: mcp-notes") in proc.stdout
+    assert not proc.stderr
+
+
+def test_entry_point_rejects_unknown_arguments(monkeypatch, capsys):
+    from mcp_notes import __main__ as entry
+    from mcp_notes import server
+
+    run = MagicMock()
+    monkeypatch.setattr(server, "main", run)
+    monkeypatch.setattr(sys, "argv", ["mcp-notes", "--vers"])
+    with pytest.raises(SystemExit) as exit_info:
+        entry.main()
+    assert exit_info.value.code == 2 and "--vers" in capsys.readouterr().err
+    run.assert_not_called()
+    monkeypatch.setattr(sys, "argv", ["mcp-notes"])
+    entry.main()
+    run.assert_called_once_with()
+
+
 class TestMain:
     """Tests for main function."""
 
     def test_main_runs_startup_and_server(self, tmp_notes_dir, monkeypatch):
         """Main runs startup and MCP server."""
-        from mcp_notes import __main__ as main_module
+        from mcp_notes import server as main_module
         from mcp_notes.server import mcp
 
         # Mock mcp.run to prevent blocking
@@ -89,7 +129,7 @@ class TestMain:
         """Main logs configuration settings."""
         import logging
 
-        from mcp_notes import __main__ as main_module
+        from mcp_notes import server as main_module
         from mcp_notes.server import mcp
 
         # Mock mcp.run
@@ -108,7 +148,7 @@ class TestMain:
 async def test_server_lifespan_keeps_startup_and_cleanup_on_serving_loop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from mcp_notes import __main__ as main_module  # noqa: PLC0415
+    from mcp_notes import server as main_module  # noqa: PLC0415
     from mcp_notes import singletons  # noqa: PLC0415
     from mcp_notes.server import mcp  # noqa: PLC0415
 
@@ -135,7 +175,7 @@ async def test_server_lifespan_keeps_startup_and_cleanup_on_serving_loop(
 async def test_server_lifespan_serves_during_auto_index_and_stops_it_before_cleanup(
     monkeypatch: pytest.MonkeyPatch, cancelled: bool
 ) -> None:
-    from mcp_notes import __main__ as main_module  # noqa: PLC0415
+    from mcp_notes import server as main_module  # noqa: PLC0415
     from mcp_notes import singletons  # noqa: PLC0415
     from mcp_notes.app import lifespan, mcp  # noqa: PLC0415
     from mcp_notes.settings import settings  # noqa: PLC0415
@@ -178,7 +218,7 @@ async def test_server_lifespan_serves_during_auto_index_and_stops_it_before_clea
 async def test_client_connects_while_auto_index_is_blocked(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from mcp_notes import __main__ as main_module  # noqa: PLC0415
+    from mcp_notes import server as main_module  # noqa: PLC0415
     from mcp_notes.server import mcp  # noqa: PLC0415
     from mcp_notes.settings import settings  # noqa: PLC0415
 
@@ -194,7 +234,7 @@ async def test_client_connects_while_auto_index_is_blocked(
 async def test_server_keeps_serving_when_auto_index_fails(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    from mcp_notes import __main__ as main_module  # noqa: PLC0415
+    from mcp_notes import server as main_module  # noqa: PLC0415
     from mcp_notes.server import mcp  # noqa: PLC0415
     from mcp_notes.settings import settings  # noqa: PLC0415
 

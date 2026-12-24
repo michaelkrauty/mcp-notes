@@ -16,20 +16,20 @@ class TestHybridSearch:
     @pytest.mark.asyncio
     async def test_semantic_search_finds_related(self, indexed_notes):
         """Semantic search finds conceptually related notes."""
-        from mcp_notes.server import search_notes
+        from tests.tool_calls import search_notes
 
         # Search for "programming language" should find Python and JS notes
         results = await search_notes(query="programming language", limit=5)
 
         assert len(results) > 0
-        titles = [r["note"]["title"] for r in results]
+        titles = [r["title"] for r in results]
         # Should find programming-related notes
         assert any("Python" in t or "JavaScript" in t for t in titles)
 
     @pytest.mark.asyncio
     async def test_semantic_search_with_tag_filter(self, indexed_notes):
         """Search with tag filter restricts results."""
-        from mcp_notes.server import search_notes
+        from tests.tool_calls import search_notes
 
         # Search for web-related with python tag
         results = await search_notes(
@@ -40,12 +40,12 @@ class TestHybridSearch:
 
         # All results should have python tag
         for r in results:
-            assert "python" in r["note"]["tags"]
+            assert "python" in r["tags"]
 
     @pytest.mark.asyncio
     async def test_semantic_search_with_category_filter(self, indexed_notes):
         """Search with category filter restricts results."""
-        from mcp_notes.server import search_notes
+        from tests.tool_calls import search_notes
 
         # Search within tutorials category
         results = await search_notes(
@@ -56,13 +56,13 @@ class TestHybridSearch:
 
         # All results should be in tutorials category
         for r in results:
-            if r["note"]["category"]:
-                assert r["note"]["category"].startswith("tutorials")
+            if r["category"]:
+                assert r["category"].startswith("tutorials")
 
     @pytest.mark.asyncio
     async def test_search_mode_note(self, indexed_notes):
         """Search in note mode returns file-level results."""
-        from mcp_notes.server import get_search
+        from mcp_notes.singletons import get_search
 
         search = await get_search()
         results = await search.search(
@@ -77,7 +77,7 @@ class TestHybridSearch:
     @pytest.mark.asyncio
     async def test_search_mode_chunk(self, indexed_notes):
         """Search in chunk mode returns section-level results."""
-        from mcp_notes.server import get_search
+        from mcp_notes.singletons import get_search
 
         search = await get_search()
         results = await search.search(
@@ -92,7 +92,7 @@ class TestHybridSearch:
     @pytest.mark.asyncio
     async def test_search_mode_both(self, indexed_notes):
         """Search in both mode returns mixed results."""
-        from mcp_notes.server import get_search
+        from mcp_notes.singletons import get_search
 
         search = await get_search()
         results = await search.search(
@@ -106,21 +106,21 @@ class TestHybridSearch:
     @pytest.mark.asyncio
     async def test_search_with_query_syntax(self, indexed_notes):
         """Search with filter syntax in query."""
-        from mcp_notes.server import search_notes
+        from tests.tool_calls import search_notes
 
         # Use tag: syntax in query
         results = await search_notes(query="tag:python programming", limit=5)
 
         # Should find python-tagged notes
         for r in results:
-            if r["note"]["tags"]:
+            if r["tags"]:
                 # At least some should have python tag
                 pass
 
     @pytest.mark.asyncio
     async def test_search_limit_respected(self, indexed_notes):
         """Search respects limit parameter."""
-        from mcp_notes.server import search_notes
+        from tests.tool_calls import search_notes
 
         results = await search_notes(query="programming", limit=2)
         assert len(results) <= 2
@@ -128,15 +128,13 @@ class TestHybridSearch:
     @pytest.mark.asyncio
     async def test_search_returns_highlights(self, indexed_notes):
         """Search returns highlight snippets."""
-        from mcp_notes.server import search_notes
+        from tests.tool_calls import search_notes
 
         results = await search_notes(query="Python programming", limit=5)
 
-        # Check that results have expected structure
+        assert results
         for r in results:
-            assert "note" in r
-            assert "score" in r
-            assert "highlights" in r
+            assert {"id", "title", "path", "score", "highlights"} <= r.keys()
 
 
 @requires_full_stack
@@ -146,7 +144,7 @@ class TestFilterOnlySearch:
     @pytest.mark.asyncio
     async def test_filter_only_by_tag(self, indexed_notes):
         """Filter-only search by tag."""
-        from mcp_notes.server import get_search
+        from mcp_notes.singletons import get_search
 
         search = await get_search()
         results = await search.search(
@@ -164,7 +162,7 @@ class TestFilterOnlySearch:
     @pytest.mark.asyncio
     async def test_filter_only_by_category(self, indexed_notes):
         """Filter-only search by category."""
-        from mcp_notes.server import get_search
+        from mcp_notes.singletons import get_search
 
         search = await get_search()
         results = await search.search(
@@ -219,8 +217,7 @@ class TestReindexNotes:
     @pytest.mark.asyncio
     async def test_reindex_updates_search(self, integration_notes_dir):
         """Reindex makes new notes searchable."""
-        from mcp_notes.server import create_note, search_notes
-        from tests.tool_calls import reindex_notes
+        from tests.tool_calls import create_note, reindex_notes, search_notes
 
         # Create a note with unique content
         await create_note(
@@ -245,37 +242,30 @@ class TestSearchWithDateFilters:
     @pytest.mark.asyncio
     async def test_search_with_after_filter(self, indexed_notes):
         """Search with after date filter."""
-        from mcp_notes.server import get_search
+        from mcp_notes.singletons import get_search
 
         search = await get_search()
 
-        # Search for notes after a past date (should find all)
-        past_date = (datetime.now(UTC) - timedelta(days=1)).isoformat()
-        results = await search.search(
-            query="programming",
-            after=past_date,
-            limit=10,
-        )
+        now = datetime.now(UTC)
+        found = await search.search(query="programming", after=now - timedelta(days=1), limit=10)
+        none = await search.search(query="programming", after=now + timedelta(days=1), limit=10)
 
-        # Should find notes created today
-        assert isinstance(results, list)
+        assert len(found) > 0
+        assert none == []
 
     @pytest.mark.asyncio
     async def test_search_with_before_filter(self, indexed_notes):
         """Search with before date filter."""
-        from mcp_notes.server import get_search
+        from mcp_notes.singletons import get_search
 
         search = await get_search()
 
-        # Search for notes before a future date (should find all)
-        future_date = (datetime.now(UTC) + timedelta(days=1)).isoformat()
-        results = await search.search(
-            query="programming",
-            before=future_date,
-            limit=10,
-        )
+        now = datetime.now(UTC)
+        found = await search.search(query="programming", before=now + timedelta(days=1), limit=10)
+        none = await search.search(query="programming", before=now - timedelta(days=1), limit=10)
 
-        assert len(results) > 0
+        assert len(found) > 0
+        assert none == []
 
 
 @requires_full_stack
@@ -285,7 +275,7 @@ class TestSearchEdgeCases:
     @pytest.mark.asyncio
     async def test_search_empty_query(self, indexed_notes):
         """Search with empty query uses filter-only mode."""
-        from mcp_notes.server import search_notes
+        from tests.tool_calls import search_notes
 
         # Empty query with tag filter
         results = await search_notes(query="", tags=["python"], limit=5)
@@ -293,16 +283,16 @@ class TestSearchEdgeCases:
 
     @pytest.mark.asyncio
     async def test_search_whitespace_query(self, indexed_notes):
-        """Search with whitespace-only query."""
-        from mcp_notes.server import search_notes
+        """A blank query without filters is rejected instead of listing arbitrary notes."""
+        from tests.tool_calls import search_notes
 
-        results = await search_notes(query="   ", limit=5)
-        assert isinstance(results, list)
+        result = await search_notes(query="   ", limit=5)
+        assert result["error_code"] == "invalid_input"
 
     @pytest.mark.asyncio
     async def test_search_special_characters(self, indexed_notes):
         """Search with special characters in query."""
-        from mcp_notes.server import search_notes
+        from tests.tool_calls import search_notes
 
         # Should not crash on special chars
         results = await search_notes(query="python & javascript", limit=5)
@@ -311,7 +301,7 @@ class TestSearchEdgeCases:
     @pytest.mark.asyncio
     async def test_search_unicode_query(self, indexed_notes):
         """Search with unicode characters."""
-        from mcp_notes.server import search_notes
+        from tests.tool_calls import search_notes
 
         results = await search_notes(query="プログラミング", limit=5)
         assert isinstance(results, list)

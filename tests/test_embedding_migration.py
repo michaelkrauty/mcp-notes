@@ -12,7 +12,6 @@ from qdrant_client.models import PointStruct, SparseVector
 from vector_core import EmbeddingClient, QdrantStorage, generate_point_id
 from vector_core.embeddings.client import CircuitBreakerOpenError
 from vector_core.embeddings.global_vocab import GlobalVocabulary
-from vector_core.embeddings.identity import EmbeddingIdentity
 from vector_core.facts import FactStore
 from vector_core.settings import settings as vector_settings
 from vector_core.storage.embedding_migration import (
@@ -35,15 +34,26 @@ from tests import tool_calls
 
 
 def model(name="new-model", dimension=128, namespace="deployment-1"):
-    client = EmbeddingClient(model=name, dim=dimension, cache_namespace=namespace)
-    client.resolve_identity = AsyncMock(
-        return_value=EmbeddingIdentity(
-            model=name, namespace=namespace, endpoint="http://isolated.invalid", dimension=dimension
-        )
+    client = EmbeddingClient(
+        base_url="http://isolated.invalid", model=name, dim=dimension, cache_namespace=namespace
     )
+    client.resolve_identity = AsyncMock(return_value=client.configured_identity())
     vector = [1.0] + [0.0] * (dimension - 1)
     client.embed_all = AsyncMock(side_effect=lambda texts, **kwargs: [vector for _ in texts])
     client.embed_single_cached = AsyncMock(return_value=vector)
+    return client
+
+
+def unidentified_model():
+    """A client that could learn its dimension only from the unavailable backend."""
+    client = EmbeddingClient(
+        base_url="http://isolated.invalid",
+        model="new-model",
+        dim=0,
+        cache_namespace="deployment-1",
+    )
+    client.resolve_identity = AsyncMock(side_effect=CircuitBreakerOpenError("isolated", 60))
+    client.embed_single_cached = AsyncMock()
     return client
 
 
@@ -310,14 +320,14 @@ async def test_forced_reindex_preserves_foreign_note_root(corpus, tmp_path):
 async def test_identity_outage_uses_retained_generation_without_dense_query(corpus, query):
     indexer, _ = corpus
     generation = await ensure_notes_collection(indexer)
-    indexer.embedder.resolve_identity.side_effect = CircuitBreakerOpenError("isolated", 60)
-    engine = NoteSearchEngine(
-        indexer.note_store, indexer.storage, indexer.embedder, indexer.global_vocab
-    )
+    embedder = unidentified_model()
+    engine = NoteSearchEngine(indexer.note_store, indexer.storage, embedder, indexer.global_vocab)
     client = await indexer.storage.get_client()
     client.query_points = AsyncMock(wraps=client.query_points)
-    await engine.search(query)
-    indexer.embedder.embed_single_cached.assert_not_awaited()
+    results = await engine.search(query)
+    embedder.resolve_identity.assert_awaited_once()
+    embedder.embed_single_cached.assert_not_awaited()
+    assert results.degraded == bool(query)
     if query:
         assert client.query_points.await_args.args[0] == generation.physical_name
         assert client.query_points.await_args.kwargs["using"] == "sparse"
@@ -359,15 +369,14 @@ async def test_owner_reindexes_metadata_fallback_after_foreign_first_migration(c
 async def test_similar_lookup_uses_stored_vector_during_identity_outage(corpus):
     indexer, note = corpus
     generation = await ensure_notes_collection(indexer)
-    indexer.embedder.resolve_identity.side_effect = CircuitBreakerOpenError("isolated", 60)
-    engine = NoteSearchEngine(
-        indexer.note_store, indexer.storage, indexer.embedder, indexer.global_vocab
-    )
+    embedder = unidentified_model()
+    engine = NoteSearchEngine(indexer.note_store, indexer.storage, embedder, indexer.global_vocab)
     client = await indexer.storage.get_client()
     client.scroll = AsyncMock(wraps=client.scroll)
     client.query_points_groups = AsyncMock(wraps=client.query_points_groups)
     await engine.find_similar(note.id)
-    indexer.embedder.embed_single_cached.assert_not_awaited()
+    embedder.resolve_identity.assert_awaited_once()
+    embedder.embed_single_cached.assert_not_awaited()
     assert client.scroll.await_args.args[0] == generation.physical_name
     assert client.query_points_groups.await_args.args[0] == generation.physical_name
     assert client.query_points_groups.await_args.kwargs["using"] == "dense"
@@ -635,7 +644,7 @@ async def test_single_write_first_handles_dimension_or_deployment_change(
 async def test_invalid_input_never_initializes_migration(tool, kwargs, monkeypatch):
     getter = AsyncMock(side_effect=AssertionError("must validate before backend access"))
     monkeypatch.setattr(mutation, "get_indexer", getter)
-    result = await tool(**kwargs)
+    result = tool_calls.unwrap(await tool(**kwargs))
     assert result["error_code"] in {"invalid_uuid", "invalid_input"}
     getter.assert_not_awaited()
 

@@ -13,6 +13,13 @@ from mcp_notes.indexing.indexer import NoteIndexer
 from mcp_notes.models import IndexStatus
 
 
+def mock_note_storage():
+    """A storage double whose scroll_records() iterates over no points."""
+    storage = AsyncMock()
+    storage.scroll_records = MagicMock()
+    return storage
+
+
 @pytest.fixture(autouse=True)
 def ready_generation(monkeypatch):
     """Indexing unit tests isolate writes from the migration coordinator."""
@@ -211,7 +218,7 @@ class TestNoteIndexerIndexAll:
         mock_store = MagicMock()
         mock_store.base_dir = Path("/home/user/notes")
         mock_store.iter_all.return_value = iter([])
-        mock_storage = AsyncMock()
+        mock_storage = mock_note_storage()
         mock_storage.collection_exists.return_value = True
 
         indexer = NoteIndexer(
@@ -233,7 +240,7 @@ class TestNoteIndexerIndexAll:
         mock_store = MagicMock()
         mock_store.base_dir = Path("/home/user/notes")
         mock_store.iter_all.return_value = iter([])
-        mock_storage = AsyncMock()
+        mock_storage = mock_note_storage()
         mock_storage.collection_exists.return_value = True
         mock_store.notes_dir = mock_store.base_dir / "notes"
         mock_store.get_note_path.return_value = mock_store.notes_dir / "known.md"
@@ -250,7 +257,10 @@ class TestNoteIndexerIndexAll:
         # Must NOT nuke the shared collection (would destroy glossary + facts).
         mock_storage.delete_collection.assert_not_called()
         mock_storage.delete_by_filter.assert_awaited_once_with(
-            indexer.collection_name, field="note_id", value=str(UUID(int=1))
+            indexer.collection_name,
+            field="note_id",
+            value=str(UUID(int=1)),
+            conditions=[FieldCondition(key="type", match=MatchAny(any=["note", "chunk"]))],
         )
 
     @pytest.mark.asyncio
@@ -262,7 +272,7 @@ class TestNoteIndexerIndexAll:
         for i, (parsed, _) in enumerate(notes):
             parsed.id = UUID(int=i)
         mock_store.iter_all.return_value = iter(notes)
-        mock_storage = AsyncMock()
+        mock_storage = mock_note_storage()
         mock_storage.collection_exists.return_value = True
 
         indexer = NoteIndexer(
@@ -295,7 +305,7 @@ class TestNoteIndexerIndexAll:
         for i, (parsed, _) in enumerate(notes):
             parsed.id = UUID(int=i)
         mock_store.iter_all.return_value = iter(notes)
-        mock_storage = AsyncMock()
+        mock_storage = mock_note_storage()
         mock_storage.collection_exists.return_value = True
 
         indexer = NoteIndexer(
@@ -359,7 +369,7 @@ class TestNoteIndexerIndexAll:
 
     @pytest.mark.asyncio
     async def test_index_all_force_skips_orphan_pruning(self):
-        """Force clears owned groups, so no second orphan-chunk scan is needed."""
+        """Force replaces whole groups, so no second orphan-chunk scan is needed."""
         mock_store = MagicMock()
         mock_store.base_dir = Path("/home/user/notes")
         parsed = MagicMock()

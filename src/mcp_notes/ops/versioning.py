@@ -13,27 +13,21 @@ from vector_core.errors import ErrorCode, error_response
 
 from mcp_notes.ops._deps import DEFAULT_DEPS, Deps
 from mcp_notes.ops._mutation import collection_mutation, prepare_collection_mutation
+from mcp_notes.settings import settings
 from mcp_notes.storage.filesystem import NoteNotFoundError
 
 logger = logging.getLogger(__name__)
 
 
 async def get_note_history(
-    note_id: str, limit: int = 10, *, deps: Deps = DEFAULT_DEPS
+    note_id: UUID, limit: int = 10, *, deps: Deps = DEFAULT_DEPS
 ) -> list[dict]:
     """Get version history for a note from git."""
-    store = deps.get_store()
-    git = deps.get_git()
-    limit = validate_limit(limit, default=10)
-
-    try:
-        uuid = UUID(note_id)
-    except ValueError:
-        return [error_response(ErrorCode.INVALID_UUID, f"Invalid UUID: {note_id}")]
-
     # Get current path for history tracking
-    note_path = store.get_note_path(uuid)
-    versions = git.get_history(uuid, limit=limit, path=note_path)
+    note_path = deps.get_store().get_note_path(note_id)
+    versions = deps.get_git().get_history(
+        note_id, limit=validate_limit(limit, default=10), path=note_path
+    )
     return [v.model_dump(mode="json") for v in versions]
 
 
@@ -82,7 +76,7 @@ async def restore_note_version(
 
     # Re-index
     try:
-        await indexer.index_note(uuid)
+        await indexer.index_note(uuid, retry_timeout=settings.interactive_retry_timeout)
     except Exception as e:
         logger.warning(f"Failed to index restored note: {e}")
 

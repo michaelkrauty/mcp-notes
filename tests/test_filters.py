@@ -2,12 +2,10 @@
 
 from datetime import UTC, datetime
 
-from mcp_notes.search.filters import (
-    SearchFilters,
-    apply_post_filters,
-    filters_to_qdrant,
-    parse_search_query,
-)
+import pytest
+from qdrant_client import QdrantClient, models
+
+from mcp_notes.search.filters import SearchFilters, filters_to_qdrant, parse_search_query
 
 
 class TestParseSearchQuery:
@@ -132,15 +130,6 @@ class TestParseSearchQuery:
 
         assert result.tags.count("work") == 1
 
-    def test_invalid_date_ignored(self):
-        """Invalid date format is ignored."""
-        # The AFTER_PATTERN only matches YYYY-MM-DD format
-        # 'invalid-date' doesn't match the pattern, so it stays in query
-        result = parse_search_query("notes after:not-a-date")
-
-        # Pattern doesn't match, so 'after:not-a-date' remains in query
-        assert "after:not-a-date" in result.query or result.after is None
-
     def test_invalid_uuid_ignored(self):
         """Invalid UUID in link filter is left in query (links_to not a supported filter)."""
         result = parse_search_query("notes links_to:not-a-uuid")
@@ -207,212 +196,104 @@ class TestFiltersToQdrant:
 
         assert conditions == []
 
-    def test_date_filters_not_in_qdrant(self):
-        """Date filters are not included (done post-filtering)."""
-        filters = SearchFilters(
-            after=datetime(2024, 1, 1, tzinfo=UTC),
-            before=datetime(2024, 12, 31, tzinfo=UTC),
-        )
-
-        conditions = filters_to_qdrant(filters)
-
-        # Date filters require post-filtering, not Qdrant conditions
-        assert conditions == []
-
-    def test_exclude_tags_not_in_qdrant(self):
-        """Excluded tags are not in Qdrant conditions (done post-filtering)."""
-        filters = SearchFilters(exclude_tags=["draft"])
-
-        conditions = filters_to_qdrant(filters)
-
-        # Exclude filters require post-filtering
-        assert conditions == []
-
-
-class TestApplyPostFilters:
-    """Tests for apply_post_filters function."""
-
-    def test_exclude_tags(self):
-        """Results with excluded tags are filtered out."""
-        results = [
-            {"payload": {"tags": ["work", "draft"]}},
-            {"payload": {"tags": ["work"]}},
-            {"payload": {"tags": ["personal"]}},
+    @pytest.mark.parametrize(
+        ("filters", "selected"),
+        [
+            (SearchFilters(after=datetime(2024, 6, 1, tzinfo=UTC)), {"june", "july"}),
+            (SearchFilters(before=datetime(2024, 6, 1, tzinfo=UTC)), {"january"}),
+            (
+                SearchFilters(
+                    after=datetime(2024, 1, 1, tzinfo=UTC), before=datetime(2024, 7, 1, tzinfo=UTC)
+                ),
+                {"january", "june"},
+            ),
+            (SearchFilters(exclude_tags=["draft", "old"]), {"june", "undated"}),
+            (SearchFilters(tags=["work"], exclude_tags=["draft"]), {"june"}),
+        ],
+    )
+    def test_dates_and_excluded_tags(self, filters, selected):
+        """The day in "after" belongs to the range, the one in "before" does not."""
+        client = QdrantClient(location=":memory:")
+        size = models.VectorParams(size=1, distance=models.Distance.DOT)
+        client.create_collection("notes", vectors_config=size)
+        payloads = [
+            {"title": "january", "created": "2024-01-01T00:00:00+00:00", "tags": ["old"]},
+            {"title": "june", "created": "2024-06-01T00:00:00Z", "tags": ["work"]},
+            {"title": "july", "created": "2024-06-30T23:00:00-05:00", "tags": ["work", "draft"]},
+            {"title": "undated"},
         ]
-        filters = SearchFilters(exclude_tags=["draft"])
-
-        filtered = apply_post_filters(results, filters)
-
-        assert len(filtered) == 2
-        assert not any("draft" in r["payload"]["tags"] for r in filtered)
-
-    def test_after_date_filter(self):
-        """Results before after date are filtered out."""
-        results = [
-            {"payload": {"created": "2024-06-01T00:00:00Z"}},
-            {"payload": {"created": "2024-01-01T00:00:00Z"}},
-            {"payload": {"created": "2024-12-01T00:00:00Z"}},
+        points = [
+            models.PointStruct(id=number, vector=[1.0], payload=payload)
+            for number, payload in enumerate(payloads)
         ]
-        filters = SearchFilters(after=datetime(2024, 3, 1, tzinfo=UTC))
+        client.upsert("notes", points)
 
-        filtered = apply_post_filters(results, filters)
+        found, _ = client.scroll("notes", models.Filter(must=filters_to_qdrant(filters)))
 
-        assert len(filtered) == 2
-
-    def test_before_date_filter(self):
-        """Results after before date are filtered out."""
-        results = [
-            {"payload": {"created": "2024-06-01T00:00:00Z"}},
-            {"payload": {"created": "2024-01-01T00:00:00Z"}},
-            {"payload": {"created": "2024-12-01T00:00:00Z"}},
-        ]
-        filters = SearchFilters(before=datetime(2024, 7, 1, tzinfo=UTC))
-
-        filtered = apply_post_filters(results, filters)
-
-        assert len(filtered) == 2
-
-    def test_date_range(self):
-        """Date range filter works correctly."""
-        results = [
-            {"payload": {"created": "2024-06-01T00:00:00Z"}},  # In range
-            {"payload": {"created": "2024-01-01T00:00:00Z"}},  # Before range
-            {"payload": {"created": "2024-12-01T00:00:00Z"}},  # After range
-        ]
-        filters = SearchFilters(
-            after=datetime(2024, 3, 1, tzinfo=UTC),
-            before=datetime(2024, 9, 1, tzinfo=UTC),
-        )
-
-        filtered = apply_post_filters(results, filters)
-
-        assert len(filtered) == 1
-        assert "2024-06" in filtered[0]["payload"]["created"]
-
-    def test_title_filter(self):
-        """Title filter works correctly."""
-        results = [
-            {"payload": {"title": "Meeting Notes"}},
-            {"payload": {"title": "Project Plan"}},
-            {"payload": {"title": "Weekly Meeting Summary"}},
-        ]
-        filters = SearchFilters(title_contains="Meeting")
-
-        filtered = apply_post_filters(results, filters)
-
-        assert len(filtered) == 2
-        assert all("meeting" in r["payload"]["title"].lower() for r in filtered)
-
-    def test_title_filter_case_insensitive(self):
-        """Title filter is case insensitive."""
-        results = [
-            {"payload": {"title": "UPPERCASE MEETING"}},
-            {"payload": {"title": "lowercase meeting"}},
-            {"payload": {"title": "Not relevant"}},
-        ]
-        filters = SearchFilters(title_contains="meeting")
-
-        filtered = apply_post_filters(results, filters)
-
-        assert len(filtered) == 2
-
-    def test_combined_filters(self):
-        """Multiple post-filters work together."""
-        results = [
-            {"payload": {"tags": ["work"], "created": "2024-06-01T00:00:00Z", "title": "Meeting"}},
-            {"payload": {"tags": ["work", "draft"], "created": "2024-06-01T00:00:00Z", "title": "Meeting"}},
-            {"payload": {"tags": ["work"], "created": "2024-01-01T00:00:00Z", "title": "Meeting"}},
-            {"payload": {"tags": ["work"], "created": "2024-06-01T00:00:00Z", "title": "Other"}},
-        ]
-        filters = SearchFilters(
-            exclude_tags=["draft"],
-            after=datetime(2024, 3, 1, tzinfo=UTC),
-            title_contains="Meeting",
-        )
-
-        filtered = apply_post_filters(results, filters)
-
-        assert len(filtered) == 1
-
-    def test_empty_filters_returns_all(self):
-        """Empty filters return all results."""
-        results = [
-            {"payload": {"tags": ["a"]}},
-            {"payload": {"tags": ["b"]}},
-        ]
-        filters = SearchFilters()
-
-        filtered = apply_post_filters(results, filters)
-
-        assert len(filtered) == 2
-
-    def test_invalid_date_in_payload_handled(self):
-        """Invalid date in payload doesn't crash."""
-        results = [
-            {"payload": {"created": "invalid-date"}},
-            {"payload": {"created": "2024-06-01T00:00:00Z"}},
-        ]
-        filters = SearchFilters(after=datetime(2024, 1, 1, tzinfo=UTC))
-
-        # Should not raise
-        filtered = apply_post_filters(results, filters)
-
-        # Result with invalid date may or may not be included depending on implementation
-        assert len(filtered) >= 1
-
-    def test_missing_payload_key_handled(self):
-        """Missing payload keys don't crash."""
-        results = [
-            {"payload": {}},  # Missing tags, created, title
-            {"payload": {"title": "Has title"}},
-        ]
-        filters = SearchFilters(
-            exclude_tags=["draft"],
-            title_contains="title",
-        )
-
-        # Should not raise
-        filtered = apply_post_filters(results, filters)
-
-        # First result has no matching title, second does
-        assert len(filtered) == 1
+        assert {point.payload["title"] for point in found} == selected
 
 
 class TestParseSearchQueryInvalidValues:
     """Tests for invalid filter values in parse_search_query."""
 
-    def test_invalid_after_date_ignored(self):
-        """Invalid after date is ignored (lines 98-99)."""
-        # 2024-99-99 matches regex pattern but fails strptime
-        result = parse_search_query("notes after:2024-99-99")
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "after:2024-99-99",
+            "before:2024-13-45",
+            "after:2024-02-30",
+            "after:2024",
+            "before:20240105",
+            "after:not-a-date",
+            "after:2024-01-01junk",
+            "before:2024-01-01,",
+            "before:",
+        ],
+    )
+    def test_invalid_date_is_reported(self, text):
+        """What is not a date up to the next space is neither a filter nor searched for."""
+        result = parse_search_query(f"notes {text}")
 
-        # The filter should be ignored (ValueError caught)
-        assert result.after is None
-        # Pattern matched and was removed from query
-        assert "after:" not in result.query
+        assert result.invalid_dates == [text]
+        assert (result.after, result.before) == (None, None)
+        assert result.query == "notes"
 
-    def test_invalid_before_date_ignored(self):
-        """Invalid before date is ignored (lines 108-109)."""
-        # 2024-13-45 matches regex but is invalid date
-        result = parse_search_query("notes before:2024-13-45")
+    def test_every_date_is_checked(self):
+        """A valid date does not hide an invalid one that follows."""
+        result = parse_search_query("notes after:2024-01-01 after:2024-02-30 before:soon")
 
-        assert result.before is None
-        assert "before:" not in result.query
+        assert result.invalid_dates == ["after:2024-02-30", "before:soon"]
+        assert result.query == "notes"
 
-    def test_impossible_date_ignored(self):
-        """Impossible date like Feb 30 is ignored."""
-        # 2024-02-30 matches regex but Feb doesn't have 30 days
-        result = parse_search_query("notes after:2024-02-30")
+    def test_repeated_dates_narrow_the_range(self):
+        """A note has to match every filter."""
+        result = parse_search_query(
+            "after:2024-01-01 before:2024-09-01 after:2024-03-01 before:2024-06-01"
+        )
 
-        assert result.after is None
-        assert "after:" not in result.query
+        assert result.after == datetime(2024, 3, 1, tzinfo=UTC)
+        assert result.before == datetime(2024, 6, 1, tzinfo=UTC)
+
+    def test_date_filter_is_a_word_of_its_own(self):
+        """The end of another word is text."""
+        result = parse_search_query("hereafter:2024-01-01")
+
+        assert (result.query, result.after) == ("hereafter:2024-01-01", None)
+
+    def test_date_needs_no_leading_zeros(self):
+        """A day or month with one digit is a date like any other."""
+        result = parse_search_query("notes after:2024-1-5 before:2024-02-9")
+
+        assert result.after == datetime(2024, 1, 5, tzinfo=UTC)
+        assert result.before == datetime(2024, 2, 9, tzinfo=UTC)
+        assert result.invalid_dates == []
 
     def test_valid_and_invalid_date_mixed(self):
         """Valid filters work even with invalid ones present."""
         result = parse_search_query("notes after:2024-99-01 before:2024-06-15")
 
-        # after should be ignored (invalid month), before should work
         assert result.after is None
+        assert result.invalid_dates == ["after:2024-99-01"]
         assert result.before is not None
         assert result.before.day == 15
 

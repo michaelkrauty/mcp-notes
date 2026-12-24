@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from mcp_notes.server import get_glossary_indexer, get_glossary_store
+from mcp_notes.singletons import get_glossary_indexer, get_glossary_store
 from tests.tool_calls import (
     add_glossary_entry,
     delete_glossary_entry,

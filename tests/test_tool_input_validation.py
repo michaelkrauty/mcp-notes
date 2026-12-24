@@ -3,7 +3,7 @@
 - revalidate_fact_sources refuses a no-argument global reset
 - add_fact / update_fact / add_facts_batch reject out-of-range confidence
 - add_fact / add_facts_batch reject blank subject_type / object_type
-- conflicting or missing arguments of the combined tools are rejected
+- conflicting, missing or invalid arguments are rejected
 - rename_tag / merge_tags normalize a spaced source tag to the stored form
 """
 
@@ -16,12 +16,13 @@ from vector_core.errors import ErrorCode, is_error_response
 
 import mcp_notes.singletons as singletons_module
 import mcp_notes.tools.facts as facts_mod
-from mcp_notes import server
 from mcp_notes.facts import FactStore, SourceIntegrityManager
+from mcp_notes.tools import glossary, notes, organize, search
 from tests.tool_calls import (
     add_fact,
     add_facts_batch,
     merge_tags,
+    query_facts,
     rename_tag,
     revalidate_fact_sources,
     update_fact,
@@ -240,78 +241,188 @@ NOTE_ID = "00000000-0000-0000-0000-000000000001"
 @pytest.mark.parametrize(
     ("tool", "kwargs", "message"),
     [
-        (server.search_notes, {"similar_to": NOTE_ID, "query": "text"}, "similar_to"),
-        (server.search_notes, {"similar_to": NOTE_ID, "tags": ["work"]}, "similar_to"),
-        (server.update_note, {"note_id": NOTE_ID, "restore_version": "a", "tags": []}, "field"),
-        (server.organize_notes, {"action": "rename_tag", "old_tag": "a"}, "requires new_tag"),
-        (server.organize_notes, {"action": "merge_tags"}, "requires source_tags, target_tag"),
-        (server.organize_notes, {"action": "move_category", "new_path": "a"}, "requires old_path"),
-        (server.query_glossary, {"query": "a", "term": "b"}, "term"),
-        (server.query_glossary, {"domain": "a", "term": "b"}, "term"),
-        (server.query_glossary, {"query": " "}, "query"),
-        (server.manage_glossary, {"action": "add", "term": "a"}, "requires expansion, definition"),
-        (server.manage_glossary, {"action": "update", "term": "a"}, "requires term_or_id"),
-        (server.manage_glossary, {"action": "delete"}, "requires term_or_id"),
-        (server.query_facts, {"query": "a", "entity": "b"}, "query and entity"),
-        (server.query_facts, {"neighbors_of": "a", "connect_from": "b"}, "neighbors_of and"),
-        (server.query_facts, {"query": "a", "subject": "b"}, "subject"),
-        (server.query_facts, {"query": ""}, "query"),
-        (server.query_facts, {"entity": "a", "object_type": "b"}, "object_type"),
-        (server.query_facts, {"connect_from": "a", "valid_at": "2026-01-01"}, "valid_at"),
-        (server.query_facts, {"connect_to": "a"}, "requires connect_from"),
-        (server.manage_facts, {"action": "add", "subject": "a"}, "requires predicate, object"),
-        (server.manage_facts, {"action": "add_batch"}, "requires facts"),
-        (server.manage_facts, {"action": "update", "context": "a"}, "requires fact_id"),
-        (server.manage_facts, {"action": "delete"}, "requires fact_id"),
+        (search.search_notes, {"similar_to": NOTE_ID, "query": "text"}, "similar_to"),
+        (search.search_notes, {"similar_to": NOTE_ID, "tags": ["work"]}, "similar_to"),
+        (search.search_notes, {}, "Provide a query"),
+        (search.search_notes, {"query": "a", "after": "yesterday"}, "Invalid after date"),
+        (search.search_notes, {"query": "a", "before": "2024-02-30"}, "Invalid before date"),
+        (search.search_notes, {"query": "a", "after": ""}, "Invalid after date"),
+        (search.search_notes, {"query": "a after:2024-02-30"}, "after:2024-02-30"),
+        (search.search_notes, {"query": "a after:soon"}, "after:soon"),
+        (search.search_notes, {"query": "a after:2024-01-01junk"}, "after:2024-01-01junk"),
+        (search.search_notes, {"query": "a after:2024-01-01 after:junk"}, "after:junk"),
         (
-            server.manage_facts,
-            {"action": "update", "fact_id": NOTE_ID, "subject": "a"},
-            "cannot be updated",
+            search.search_notes,
+            {"query": "a before:2024-01-01", "after": "2024-01-02"},
+            "after (2024-01-02) must be earlier than before (2024-01-01)",
         ),
-        (server.manage_facts, {"action": "verify", "status": "active"}, "status"),
-        (server.manage_facts, {"action": "revalidate"}, "source_id or source_type"),
+        (notes.create_note, {"title": " ", "content": "a"}, "title cannot be empty"),
+        (notes.update_note, {"note_id": NOTE_ID}, "at least one of title"),
+        (notes.update_note, {"note_id": NOTE_ID, "title": ""}, "title cannot be empty"),
+        (notes.update_note, {"note_id": NOTE_ID, "restore_version": "a", "tags": []}, "field"),
+        (organize.organize_notes, {"kind": "tag", "sources": [], "target": "a"}, "empty"),
+        (organize.organize_notes, {"kind": "tag", "sources": ["a", " "], "target": "b"}, "empty"),
+        (organize.organize_notes, {"kind": "tag", "sources": ["a"], "target": "-"}, "target tag"),
+        (
+            organize.organize_notes,
+            {"kind": "category", "sources": ["a", "b"], "target": "c"},
+            "exactly one category",
+        ),
+        (organize.organize_notes, {"kind": "category", "sources": [], "target": "c"}, "exactly"),
+        (organize.organize_notes, {"kind": "category", "sources": [""], "target": "c"}, "empty"),
+        (glossary.query_glossary, {"query": "a", "term": "b"}, "term"),
+        (glossary.query_glossary, {"domain": "a", "term": "b"}, "term"),
+        (glossary.query_glossary, {"query": " "}, "query"),
+        (glossary.manage_glossary, {"action": "add", "term": "a"}, "requires expansion, defin"),
+        (
+            glossary.manage_glossary,
+            {"action": "add", "term_or_id": "a", "term": "a", "expansion": "b", "definition": "c"},
+            "add does not accept term_or_id",
+        ),
+        (glossary.manage_glossary, {"action": "update", "term": "a"}, "requires term_or_id"),
+        (glossary.manage_glossary, {"action": "update", "term_or_id": "a"}, "at least one field"),
+        (glossary.manage_glossary, {"action": "delete"}, "requires term_or_id"),
+        (
+            glossary.manage_glossary,
+            {"action": "delete", "term_or_id": "a", "definition": "b", "aliases": []},
+            "delete does not accept definition, aliases",
+        ),
+        (facts_mod.query_facts, {"query": "a", "entity": "b"}, "query and entity"),
+        (facts_mod.query_facts, {"neighbors_of": "a", "connect_from": "b"}, "neighbors_of and"),
+        (facts_mod.query_facts, {"query": "a", "subject": "b"}, "subject"),
+        (facts_mod.query_facts, {"query": ""}, "query"),
+        (facts_mod.query_facts, {"entity": "a", "object_type": "b"}, "object_type"),
+        (facts_mod.query_facts, {"connect_from": "a", "valid_at": "2026-01-01"}, "valid_at"),
+        (facts_mod.query_facts, {"connect_to": "a"}, "requires connect_from"),
+        (facts_mod.query_facts, {"entity": "a", "max_depth": 2}, "requires connect_from"),
+        (facts_mod.query_facts, {"connect_from": "a", "max_depth": 11}, "between 1 and 10"),
+        (facts_mod.query_facts, {"valid_at": "2024"}, "valid_at"),
+        (facts_mod.query_facts, {"min_confidence": 2}, "min_confidence"),
+        (facts_mod.edit_fact, {"fact_id": NOTE_ID}, "at least one of context"),
+        (facts_mod.edit_fact, {"fact_id": NOTE_ID, "valid_to": "soon"}, "valid_to"),
+        (facts_mod.verify_facts, {"status": "active"}, "status"),
+        (facts_mod.verify_facts, {"fact_id": NOTE_ID, "status": "deleted"}, "fact_id cannot"),
+        (facts_mod.verify_facts, {"fact_id": NOTE_ID, "limit": 5}, "fact_id cannot"),
+        (facts_mod.revalidate_sources, {}, "source_id or source_type"),
+        (
+            facts_mod.revalidate_sources,
+            {"fact_id": NOTE_ID, "source_id": NOTE_ID},
+            "fact_id cannot be combined",
+        ),
+        (
+            facts_mod.revalidate_sources,
+            {"fact_id": NOTE_ID, "source_type": "note"},
+            "fact_id cannot be combined",
+        ),
+        (facts_mod.revalidate_sources, {"source_type": "web"}, "Invalid source_type"),
     ],
 )
-async def test_combined_tools_reject_bad_arguments(tool, kwargs, message, monkeypatch):
+async def test_tools_reject_bad_arguments(tool, kwargs, message, monkeypatch):
     def unexpected():
-        raise AssertionError("arguments must be checked before opening any store")
+        raise AssertionError("arguments must be checked before anything changes")
 
     module = sys.modules[tool.__module__]
+    # Reading a store is harmless, unlike opening the index or changing anything.
     for name in [name for name in vars(module) if name.startswith("get_") and name != "get_status"]:
-        monkeypatch.setattr(module, name, unexpected)
+        if name not in ("get_store", "get_fact_store"):
+            monkeypatch.setattr(module, name, unexpected)
     result = await tool(**kwargs)
-    error = result[0] if isinstance(result, list) else result
-    assert error["error_code"] == ErrorCode.INVALID_INPUT.value
-    assert message in error["message"]
+    assert result.is_error
+    assert result.structured_content["error"]["code"] in ("invalid_input", "validation_failed")
+    assert message in result.structured_content["error"]["message"]
 
 
-async def test_dry_run_reports_without_writing(monkeypatch):
+@pytest.mark.parametrize(
+    ("tool", "kwargs"),
+    [
+        (search.search_notes, {"similar_to": "x"}),
+        (notes.read_note, {"note_id": "x"}),
+        (notes.update_note, {"note_id": "x", "title": "a"}),
+        (notes.delete_note, {"note_id": "x"}),
+        (facts_mod.edit_fact, {"fact_id": "x", "context": "a"}),
+        (facts_mod.delete_fact, {"fact_id": "x"}),
+        (facts_mod.verify_facts, {"fact_id": "x"}),
+        (facts_mod.revalidate_sources, {"fact_id": "x"}),
+        (facts_mod.revalidate_sources, {"source_id": "x"}),
+    ],
+)
+async def test_tools_reject_invalid_uuids(tool, kwargs):
+    result = await tool(**kwargs)
+    assert result.is_error
+    assert result.structured_content == {
+        "error": {"code": "invalid_uuid", "message": "Invalid UUID: x"}
+    }
+
+
+@pytest.mark.parametrize("kind", ["tag", "category"])
+async def test_organize_previews_unless_told_to_write(monkeypatch, kind):
     store, _ = TestTagNormalization._mocks_with_tag("old")
-    monkeypatch.setattr("mcp_notes.tools.organize.get_store", lambda: store)
-    result = await server.organize_notes("rename_tag", old_tag="old", new_tag="new", dry_run=True)
-    assert result["affected_count"] == 1
+    store.list_all.return_value[0].category = "old/child"
+    monkeypatch.setattr(organize, "get_store", lambda: store)
+    result = await organize.organize_notes(kind, ["old"], "new")
+    assert result == {
+        "dry_run": True,
+        "affected_count": 1,
+        "affected_notes": [{"id": "note-1", "title": "Title"}],
+    }
     store.update.assert_not_called()
 
 
-async def test_fact_modes_and_verification(temp_fact_store, monkeypatch):
+async def test_fact_modes(temp_fact_store):
+    fact = await add_fact("A", "knows", "B")
+    other = await add_fact("B", "knows", "C")
+    assert [f["id"] for f in await query_facts()] == [other["id"], fact["id"]]
+    assert [f["id"] for f in await query_facts(subject="a")] == [fact["id"]]
+    assert [f["id"] for f in await query_facts(entity="B")] == [other["id"], fact["id"]]
+    neighbors = await query_facts(neighbors_of="B")
+    assert {(n["id"], n["entity"], n["direction"]) for n in neighbors} == {
+        (fact["id"], "A", "incoming"),
+        (other["id"], "C", "outgoing"),
+    }
+    paths = await query_facts(connect_from="A", connect_to="C")
+    assert paths[0]["entities"] == ["A", "B", "C"]
+    # Every mode has the same envelope and limit.
+    for mode in ({}, {"predicate": "knows"}, {"entity": "B"}, {"neighbors_of": "B"}):
+        result = await facts_mod.query_facts(**mode, limit=1)
+        assert (len(result["results"]), result["truncated"]) == (1, True), mode
+        result = await facts_mod.query_facts(**mode, limit=2)
+        assert (len(result["results"]), result["truncated"]) == (2, False), mode
+    result = await facts_mod.query_facts(connect_from="A", limit=1)
+    assert (len(result["results"]), result["truncated"]) == (1, True)
+
+
+async def test_sources_are_verified_and_revalidated(temp_fact_store, monkeypatch):
     source = {"source_type": "note", "source_id": NOTE_ID}
     fact = await add_fact("A", "knows", "B", **source)
-    await add_fact("B", "knows", "C")
-    assert {f["subject"] for f in await server.query_facts()} == {"A", "B"}
-    assert [f["id"] for f in await server.query_facts(subject="a")] == [fact["id"]]
-    assert (await server.query_facts(entity="B"))["total_facts"] == 2
-    assert len(await server.query_facts(neighbors_of="B")) == 2
-    paths = await server.query_facts(connect_from="A", connect_to="C")
-    assert paths[0]["entities"] == ["A", "B", "C"]
-
+    other = await add_fact("B", "knows", "C", **source)
     manager = SourceIntegrityManager(fact_store=temp_fact_store)
     monkeypatch.setattr(facts_mod, "get_integrity_manager", lambda: manager)
+
+    async def stale(**options):
+        return {fact["id"] for fact in (await facts_mod.verify_facts(**options))["results"]}
+
+    assert await stale() == set()
     manager.mark_note_modified(UUID(NOTE_ID))
-    report = await server.manage_facts("verify")
-    assert report["statistics"]["needs_attention"] == 1
-    assert [f["id"] for f in report["stale"]] == [fact["id"]]
-    assert (await server.manage_facts("verify", status="deleted"))["stale"] == []
-    checked = await server.manage_facts("verify", fact_id=fact["id"])
-    assert checked["modified_sources"] == 1
-    assert (await server.manage_facts("revalidate", source_id=NOTE_ID))["revalidated_count"] == 1
-    assert (await server.manage_facts("verify"))["stale"] == []
+    report = await facts_mod.verify_facts(limit=1)
+    assert report["statistics"]["needs_attention"] == 2
+    assert (len(report["results"]), report["truncated"]) == (1, True)
+    assert await stale() == await stale(status="modified") == {fact["id"], other["id"]}
+    assert await stale(status="deleted") == set()
+    checked = await facts_mod.verify_facts(fact_id=fact["id"])
+    assert (checked["id"], checked["modified_sources"]) == (fact["id"], 1)
+
+    # Only the fact that was checked is current again, not every fact with this source.
+    before = temp_fact_store.read(UUID(fact["id"])).modified
+    assert await revalidate_fact_sources(fact_id=fact["id"]) == {"revalidated_count": 1}
+    assert await stale() == {other["id"]}
+    assert temp_fact_store.read(UUID(fact["id"])).modified > before
+    assert await revalidate_fact_sources(source_id=NOTE_ID, source_type="note") == {
+        "revalidated_count": 2
+    }
+    assert await stale() == set()
+
+
+@pytest.mark.parametrize("tool", [facts_mod.verify_facts, facts_mod.revalidate_sources])
+async def test_unknown_fact_is_not_reported_as_sound(temp_fact_store, tool):
+    result = await tool(fact_id=NOTE_ID)
+    assert result.structured_content["error"]["code"] == "fact_not_found"

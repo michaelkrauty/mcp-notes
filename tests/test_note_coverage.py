@@ -11,7 +11,9 @@ from vector_core.embeddings.client import CircuitBreakerOpenError
 from vector_core.embeddings.sparse import SparseVector
 from vector_core.storage.hybrid import HybridSearcher
 
+from mcp_notes.ops.search import search_notes
 from mcp_notes.search.engine import NoteSearchEngine
+from mcp_notes.singletons import get_indexer
 
 
 @pytest.fixture
@@ -45,6 +47,8 @@ async def test_note_search_groups_each_modality_and_rolls_up_passage(options, re
         SimpleNamespace(groups=[SimpleNamespace(id=note_id, hits=[hit])]),
         SimpleNamespace(groups=[SimpleNamespace(id=note_id, hits=[sparse_hit])]),
     ]
+    # Only the winner's payload is fetched, once the ranking is known.
+    client.scroll.return_value = ([hit], None)
     storage = MagicMock()
     storage.get_client = AsyncMock(return_value=client)
     storage._get_client = AsyncMock(return_value=client)
@@ -77,7 +81,12 @@ async def test_note_search_groups_each_modality_and_rolls_up_passage(options, re
         ]
         assert len(types) == 1
         assert set(types[0].match.any) == {"note", "chunk"}
+        assert call.kwargs["with_payload"] is False
     client.query_points.assert_not_awaited()
+    client.scroll.assert_awaited_once()
+    winners, query_filter = client.scroll.await_args.kwargs["scroll_filter"].must
+    assert winners.has_id == [hit.id]
+    assert query_filter == client.query_points_groups.await_args.kwargs["query_filter"]
 
 
 async def test_note_search_sparse_fallback_still_groups_passages(ready_engine):
@@ -88,7 +97,9 @@ async def test_note_search_sparse_fallback_still_groups_passages(ready_engine):
         payload={"note_id": note_id, "type": "chunk", "content": "tail marker", "title": "Tail"},
     )
     client = AsyncMock()
-    client.query_points_groups.return_value = SimpleNamespace(groups=[SimpleNamespace(hits=[hit])])
+    client.query_points_groups.return_value = SimpleNamespace(
+        groups=[SimpleNamespace(id=note_id, hits=[hit])]
+    )
     storage = MagicMock()
     storage.get_client = AsyncMock(return_value=client)
     embedder = MagicMock()
@@ -102,7 +113,8 @@ async def test_note_search_sparse_fallback_still_groups_passages(ready_engine):
 
     results = await engine.search("tail marker", mode="note")
 
-    assert [(result.result_type, result.degraded) for result in results] == [("note", True)]
+    assert [result.result_type for result in results] == ["note"]
+    assert results.degraded
     client.query_points_groups.assert_awaited_once()
     assert client.query_points_groups.call_args.kwargs["using"] == "sparse"
     assert client.query_points_groups.call_args.kwargs["group_by"] == "note_id"
@@ -218,3 +230,36 @@ async def test_dense_only_long_tail_retrieval_and_similarity(tmp_path, monkeypat
     finally:
         await client.close()
         await embedder.close()
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "wanted words after:2025-01-01",
+        "wanted words -tag:old",
+        "wanted words title:GARDEN",
+        "after:2025-01-01",
+        "title:garden",
+    ],
+)
+async def test_filters_apply_to_all_notes_and_not_to_the_best_matches(
+    query, tmp_notes_dir, offline_collection
+):
+    def write(title, created, tag, body):
+        note_id = uuid4()
+        (tmp_notes_dir / "notes" / f"note-{note_id}.md").write_text(
+            f"---\nid: {note_id}\ntitle: {title}\ncreated: '{created}'\n"
+            f"modified: '{created}'\ntags: [{tag}]\n---\n\n{body}\n"
+        )
+
+    (tmp_notes_dir / "notes").mkdir()
+    for number in range(40):
+        write(f"Other {number}", "2024-01-01T00:00:00Z", "old", "wanted words")
+    write("Garden plan", "2025-06-01T00:00:00Z", "new", "tomatoes")
+    await (await get_indexer()).index_all()
+
+    # One more than the hits that there are, so the list has to be complete.
+    found = await search_notes(query=query, limit=3)
+
+    assert {note["title"] for note in found["results"]} == {"Garden plan"}
+    assert not found["truncated"]

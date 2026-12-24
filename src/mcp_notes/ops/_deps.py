@@ -1,18 +1,24 @@
 """Inject lazy resource getters, not eagerly initialized backend clients."""
 
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from __future__ import annotations
 
-from vector_core.glossary import GlossaryIndexer, GlossaryStore
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from mcp_notes import singletons
-from mcp_notes.facts import FactIndexer, FactStore, SourceIntegrityManager
-from mcp_notes.indexing.indexer import NoteIndexer
-from mcp_notes.links.resolver import LinkResolver
-from mcp_notes.search.engine import NoteSearchEngine
-from mcp_notes.services import NoteService
-from mcp_notes.storage.filesystem import NoteStore
-from mcp_notes.storage.git import GitManager
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
+    from vector_core.glossary import GlossaryIndexer, GlossaryStore
+
+    from mcp_notes.facts import FactIndexer, FactStore, SourceIntegrityManager
+    from mcp_notes.indexing.indexer import NoteIndexer
+    from mcp_notes.links.resolver import LinkResolver
+    from mcp_notes.search.engine import NoteSearchEngine
+    from mcp_notes.services.note_service import NoteService
+    from mcp_notes.storage.filesystem import NoteStore
+    from mcp_notes.storage.git import GitManager
 
 
 @dataclass(frozen=True, kw_only=True)

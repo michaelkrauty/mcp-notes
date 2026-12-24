@@ -5,7 +5,6 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-
 from vector_core.facts import (
     FactSource,
     FactStore,

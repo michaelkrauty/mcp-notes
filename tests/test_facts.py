@@ -1,7 +1,6 @@
 """Tests for facts subsystem."""
 
 from datetime import UTC, date, datetime
-from pathlib import Path
 from uuid import uuid4
 
 import pytest
