@@ -34,6 +34,13 @@ class SearchFilters:
     # Title filter
     title_contains: str | None = None
 
+    def narrow_dates(self, after: datetime | None = None, before: datetime | None = None) -> None:
+        """Intersect additional bounds with every date already supplied."""
+        if after is not None:
+            self.after = max(after, self.after or after)
+        if before is not None:
+            self.before = min(before, self.before or before)
+
     def add_tags(self, tags: list[str] | None) -> None:
         """Add explicit tag filters, normalized to stored form and de-duplicated.
 
@@ -61,14 +68,13 @@ class SearchFilters:
         self.category = slugify_category_path(category) or None
 
 
-# Filter patterns
-# Use negative lookbehind to prevent TAG_PATTERN from matching inside -tag:
-TAG_PATTERN = re.compile(r"(?<!-)tag:(\S+)")
-EXCLUDE_TAG_PATTERN = re.compile(r"-tag:(\S+)")
-CATEGORY_PATTERN = re.compile(r"category:(\S+)")
+# Filters start a word. A substring of an identifier or URL is search text.
+TAG_PATTERN = re.compile(r"(?<!\S)tag:(\S+)")
+EXCLUDE_TAG_PATTERN = re.compile(r"(?<!\S)-tag:(\S+)")
+CATEGORY_PATTERN = re.compile(r"(?<!\S)category:(\S+)")
 # Up to the next space, so that a wrong date is reported instead of searched for
-DATE_PATTERN = re.compile(r"(?<!\w)(after|before):(\S*)")
-TITLE_PATTERN = re.compile(r"title:(\S+)")
+DATE_PATTERN = re.compile(r"(?<!\S)(after|before):(\S*)")
+TITLE_PATTERN = re.compile(r"(?<!\S)title:(\S+)")
 
 
 def parse_search_query(query: str) -> SearchFilters:
@@ -123,9 +129,9 @@ def parse_search_query(query: str) -> SearchFilters:
             filters.invalid_dates.append(match.group(0))
             continue
         if name == "after":
-            filters.after = max(date, filters.after or date)
+            filters.narrow_dates(after=date)
         else:
-            filters.before = min(date, filters.before or date)
+            filters.narrow_dates(before=date)
     query = DATE_PATTERN.sub("", query)
 
     # Extract title filter

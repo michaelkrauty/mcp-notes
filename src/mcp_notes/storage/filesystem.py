@@ -4,7 +4,8 @@ import logging
 import os
 import re
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -12,12 +13,19 @@ from uuid import UUID, uuid4
 from mcp_notes.constants import normalize_tag
 from mcp_notes.models import Note, NoteSummary
 from mcp_notes.settings import settings
+from mcp_notes.storage.fileops import (
+    NoteTooLargeError,
+    check_note_size,
+    read_note_bytes,
+    read_note_text,
+)
 from mcp_notes.storage.fileops import atomic_write as _atomic_write
 from mcp_notes.storage.fileops import file_lock as _file_lock
 from mcp_notes.storage.parser import (
     ParsedNote,
     extract_inline_links,
     parse_note,
+    read_parsed_note,
     serialize_note,
 )
 from mcp_notes.storage.slugify import (
@@ -32,30 +40,6 @@ logger = logging.getLogger(__name__)
 _UUID_PATTERN = re.compile(
     rb"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 )
-
-
-def read_note_text(path: Path) -> str:
-    """
-    Read a note file, refusing one larger than max_note_size_kb.
-
-    The size is checked on the open file, and at most one byte past the limit
-    is ever read, so a note that grows between the check and the read is still
-    refused without being loaded whole. Newlines are translated as text-mode
-    reading does.
-
-    Raises:
-        NoteTooLargeError: If the file exceeds max_note_size_kb
-        OSError: If the file cannot be read
-        UnicodeDecodeError: If the file is not valid UTF-8
-    """
-    limit = settings.max_note_size_kb * 1024
-    with path.open("rb") as f:
-        size = os.fstat(f.fileno()).st_size
-        data = f.read(limit + 1) if size <= limit else b""
-    if size > limit or len(data) > limit:
-        size_kb = (max(size, len(data)) + 1023) // 1024
-        raise NoteTooLargeError(path, size_kb, settings.max_note_size_kb)
-    return data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _read_note_prefix(path: Path) -> tuple[bytes, bool]:
@@ -115,19 +99,6 @@ def _safe_rglob(directory: Path, pattern: str) -> Iterator[Path]:
             continue
 
         yield path
-
-
-class NoteTooLargeError(Exception):
-    """Raised when a note exceeds the maximum allowed size."""
-
-    def __init__(self, path: Path | str, size_kb: int, max_kb: int):
-        self.path = path
-        self.size_kb = size_kb
-        self.max_kb = max_kb
-        super().__init__(
-            f"Note too large: {path} is {size_kb} KB (max {max_kb} KB). "
-            f"Increase NOTES_MAX_NOTE_SIZE_KB to allow larger notes."
-        )
 
 
 class NoteParseError:
@@ -214,7 +185,7 @@ class NoteStore:
         conditions where the file path changes between reading the UUID index
         and acquiring the lock.
         """
-        self._locks_dir.mkdir(exist_ok=True)
+        self._locks_dir.mkdir(parents=True, exist_ok=True)
         return self._locks_dir / f"{note_id}.lock"
 
     # Lock files are deliberately never deleted. There is no such thing as a
@@ -235,14 +206,21 @@ class NoteStore:
             NoteNotFoundError: If note not in index
             PathTraversalError: If path is a symlink or escapes notes_dir
         """
-        path = self.uuid_index.get_path(note_id)
+        path = self.get_note_path(note_id)
         if path is None:
             raise NoteNotFoundError(f"Note not found in index: {note_id}")
+        self._validate_path(path)
+        return path
 
-        # Security: Reject symlinks BEFORE resolution (prevents symlink-based escapes)
-        if path.is_symlink():
-            logger.warning(f"Symlink detected in notes directory: {path}")
-            raise PathTraversalError(f"Symlinks not allowed: {path}")
+    def _validate_path(self, path: Path) -> None:
+        """Only regular note paths below the configured root may be read or written."""
+        if not path.is_relative_to(self.notes_dir) or path.suffix != ".md":
+            raise PathTraversalError(f"Not a note path: {path}")
+        for part in (path, *path.parents):
+            if part == self.notes_dir:
+                break
+            if part.is_symlink():
+                raise PathTraversalError(f"Symlinks not allowed: {part}")
 
         # Defense-in-depth: verify resolved path is within notes_dir
         try:
@@ -252,9 +230,8 @@ class NoteStore:
 
         if not resolved.is_relative_to(self.notes_dir.resolve()):
             raise PathTraversalError(f"Path traversal detected: {path} escapes {self.notes_dir}")
-        return path
 
-    def _current_path(self, note_id: UUID) -> Path:
+    def _current_path(self, note_id: UUID, *, discover: bool = True) -> Path:
         """
         Get the path of an existing note file.
 
@@ -266,7 +243,14 @@ class NoteStore:
             NoteNotFoundError: If the note has no file
             PathTraversalError: If path is a symlink or escapes notes_dir
         """
-        path = self._note_path(note_id)
+        try:
+            path = self._note_path(note_id)
+        except NoteNotFoundError:
+            if not discover or not self.notes_dir.is_dir():
+                raise
+            # A pull or manual import need not have touched the index at all.
+            self.uuid_index.rebuild()
+            path = self._note_path(note_id)
         if not path.exists():
             self.uuid_index.rebuild_if_path_missing(note_id)
             path = self._note_path(note_id)
@@ -346,7 +330,7 @@ class NoteStore:
 
     def exists(self, note_id: UUID) -> bool:
         """Check if a note exists."""
-        return self.uuid_index.exists(note_id)
+        return self.locate(note_id) is not None
 
     def create(
         self,
@@ -371,6 +355,7 @@ class NoteStore:
         """
         self.ensure_directories()
 
+        supplied_id = note_id is not None
         note_id = note_id or uuid4()
         now = datetime.now(UTC)
 
@@ -398,14 +383,17 @@ class NoteStore:
         # Build path based on category
         path = self._build_note_path(note_id, title, category)
 
-        # Ensure category directory exists
-        path.parent.mkdir(parents=True, exist_ok=True)
-
-        # Write file
-        _atomic_write(path, file_content)
-
-        # Update UUID index
-        self.uuid_index.add(note_id, path)
+        check_note_size(path, len(file_content.encode("utf-8")))
+        with _file_lock(self._get_note_lock_path(note_id)):
+            if supplied_id:
+                # Includes imports and moves not yet recorded by this process.
+                self.uuid_index.rebuild()
+            if self.uuid_index.exists(note_id) or self.uuid_index.is_reserved(note_id):
+                raise FileExistsError(f"Note ID already in use: {note_id}")
+            self._validate_path(path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write(path, file_content, replace=False, sync_dir=True)
+            self.uuid_index.add(note_id, path)
 
         logger.info(f"Created note: {note_id} - {title} at {path}")
 
@@ -437,9 +425,7 @@ class NoteStore:
         """
         path = self._current_path(note_id)
 
-        # Refuses an oversized note before reading it into memory
-        content = read_note_text(path)
-        parsed = parse_note(content)
+        parsed = read_parsed_note(path, note_id)
 
         # Derive category from path
         category = self._category_from_path(path)
@@ -463,6 +449,9 @@ class NoteStore:
         content: str | None = None,
         tags: list[str] | None = None,
         category: str | None = None,
+        *,
+        before_update: Callable[[Path, str], None] | None = None,
+        expected: NoteSummary | None = None,
     ) -> Note:
         """
         Update an existing note.
@@ -476,6 +465,8 @@ class NoteStore:
             content: New body content (optional)
             tags: New tags (optional, pass empty list to clear)
             category: New category (optional, triggers move if changed)
+            before_update: Checkpoint the current file under the note lock, or raise to abort
+            expected: Require metadata used to compute a bulk edit to still match
 
         Returns:
             Updated Note
@@ -491,9 +482,14 @@ class NoteStore:
         with _file_lock(note_lock_path):
             # NOW read path from UUID index (inside lock, so path is stable)
             old_path = self._current_path(note_id)
-            existing_content = read_note_text(old_path)
-            parsed = parse_note(existing_content)
-            old_category = self._category_from_path(old_path)
+            parsed = read_parsed_note(old_path, note_id)
+            if expected is not None and (
+                (tags is not None and expected.tags != parsed.tags)
+                or (
+                    category is not None and expected.category != self._category_from_path(old_path)
+                )
+            ):
+                raise OSError(f"Note metadata changed during bulk update: {old_path}")
 
             # Determine new values
             new_title = title if title is not None else parsed.title
@@ -503,12 +499,6 @@ class NoteStore:
                 new_tags = list(dict.fromkeys(n for n in (normalize_tag(t) for t in tags) if n))
             else:
                 new_tags = parsed.tags
-
-            # Handle category change (None means keep existing, "" means move to root)
-            if category is not None:
-                new_category = category if category else None
-            else:
-                new_category = old_category
 
             # Extract inline links from the body. When the body content is not
             # being replaced (content is None), also preserve any frontmatter
@@ -533,21 +523,31 @@ class NoteStore:
                 links=inline_links if inline_links else None,
                 created=parsed.created,
                 modified=now,
+                extra_frontmatter=parsed.raw_frontmatter,
             )
 
-            # Check if we need to move the file
-            new_path = self._build_note_path(note_id, new_title, new_category)
-            needs_move = old_path != new_path
+            # Keep a hand-edited filename and directory unless asked to change them.
+            new_path = old_path
+            if title is not None and title != parsed.title:
+                new_path = new_path.with_name(build_filename(title, note_id))
+            if category is not None:
+                new_path = self.notes_dir / slugify_category_path(category) / new_path.name
+            check_note_size(new_path, len(file_content.encode("utf-8")))
+            if before_update is not None:
+                before_update(old_path, parsed.title)
+                if read_note_text(old_path) != parsed.content:
+                    raise OSError(f"Note changed during update: {old_path}")
 
-            if needs_move:
-                # Ensure new directory exists
+            if old_path != new_path:
+                self._validate_path(new_path)
                 new_path.parent.mkdir(parents=True, exist_ok=True)
-
-                # Write to new location
-                _atomic_write(new_path, file_content)
-
-                # Delete old file
-                old_path.unlink()
+                _atomic_write(new_path, file_content, replace=False, sync_dir=True)
+                try:
+                    old_path.unlink()
+                except OSError:
+                    # Do not leave two live files claiming the same UUID.
+                    new_path.unlink()
+                    raise
 
                 # Cleanup empty folders
                 self._cleanup_empty_folders(old_path.parent)
@@ -558,7 +558,7 @@ class NoteStore:
                 logger.info(f"Moved note: {note_id} from {old_path} to {new_path}")
             else:
                 # Update in place
-                _atomic_write(old_path, file_content)
+                _atomic_write(old_path, file_content, sync_dir=True)
                 logger.info(f"Updated note: {note_id} - {new_title}")
 
             return Note(
@@ -573,7 +573,13 @@ class NoteStore:
                 modified=now,
             )
 
-    def delete(self, note_id: UUID) -> bool:
+    def delete(
+        self,
+        note_id: UUID,
+        *,
+        before_delete: Callable[[Path, str], None] | None = None,
+        after_delete: Callable[[Path, str], None] | None = None,
+    ) -> bool:
         """
         Delete a note.
 
@@ -581,6 +587,8 @@ class NoteStore:
 
         Args:
             note_id: Note UUID
+            before_delete: Checkpoint the current file under the note lock, or raise to abort
+            after_delete: Record the removal under the same lock, or raise to undo it
 
         Returns:
             True if deleted
@@ -592,16 +600,37 @@ class NoteStore:
         note_lock_path = self._get_note_lock_path(note_id)
         with _file_lock(note_lock_path):
             path = self._current_path(note_id)
-            parent = path.parent
+            # Keep the exact bytes, including the original line endings, for rollback.
+            original = read_note_bytes(path) if before_delete or after_delete else None
+            parsed = read_parsed_note(path, note_id)
+            if before_delete is not None:
+                before_delete(path, parsed.title)
+            if original is not None and read_note_bytes(path) != original:
+                raise OSError(f"Note changed during deletion: {path}")
 
-            # Delete file
             path.unlink()
-
-            # Remove from index
-            self.uuid_index.remove(note_id)
+            # A reader can discover files during the Git commit. Reserve the
+            # ID now, before any such scan can promote a leftover copy.
+            self.uuid_index.remove(note_id, deleted_path=path)
+            if after_delete is not None:
+                try:
+                    after_delete(path, parsed.title)
+                except BaseException:
+                    # A writer outside the store may already have recreated it.
+                    assert original is not None
+                    self._validate_path(path)
+                    with suppress(FileExistsError):
+                        _atomic_write(path, original.decode(), replace=False, sync_dir=True)
+                    # Do not register a foreign or incomplete replacement as ours.
+                    with suppress(OSError, ValueError, NoteTooLargeError):
+                        read_parsed_note(path, note_id)
+                        # Drop the deletion reservation on rollback unless there
+                        # really is another claimant. A later rename must work.
+                        self.uuid_index.rebuild()
+                    raise
 
             # Cleanup empty folders
-            self._cleanup_empty_folders(parent)
+            self._cleanup_empty_folders(path.parent)
 
             logger.info(f"Deleted note: {note_id}")
             return True
@@ -625,23 +654,36 @@ class NoteStore:
             Tuple of (ParsedNote, category) for each note file
         """
         parse_errors: list[NoteParseError] = []
-        added: dict[UUID, Path] = {}
+        refreshed = False
 
         # Security: Use _safe_rglob to skip symlinks and escaped paths
         for path in _safe_rglob(self.notes_dir, "*.md"):
             try:
-                parsed = parse_note(read_note_text(path))
+                parsed = read_parsed_note(path)
+                known = self.uuid_index.get_path(parsed.id)
+                if (
+                    not refreshed
+                    and known != path
+                    and (
+                        known is None
+                        or not known.exists()
+                        or not self.uuid_index.is_reserved(parsed.id)
+                    )
+                ):
+                    # Discover under the index lock, never replay a stale path
+                    # after yielding to a caller that might move or delete it.
+                    self.uuid_index.rebuild()
+                    refreshed = True
+                    known = self.uuid_index.get_path(parsed.id)
+                if known != path:
+                    raise ValueError(f"Conflicting note ID {parsed.id} in {path}")
             except Exception as e:
                 parse_errors.append(NoteParseError(path, e))
                 logger.warning(f"Failed to parse {path}: {e}")
                 continue
-            known = self.uuid_index.get_path(parsed.id)
-            if known is None or (known != path and not known.exists()):
-                added[parsed.id] = path
             parsed.path = path.absolute()
             yield parsed, self._category_from_path(path)
 
-        self.uuid_index.add_all(added)
         with self._parse_errors_lock:
             self._last_parse_errors = parse_errors
         if parse_errors:
@@ -714,7 +756,7 @@ class NoteStore:
     def get_summary(self, note_id: UUID) -> NoteSummary:
         """Get summary for a single note."""
         path = self._current_path(note_id)
-        parsed = parse_note(read_note_text(path))
+        parsed = read_parsed_note(path, note_id)
         parsed.path = path.absolute()
         return summarize(parsed, self._category_from_path(path))
 
@@ -737,12 +779,13 @@ class NoteStore:
         Returns:
             Path to note file, or None if not found
         """
-        return self.uuid_index.get_path(note_id)
+        return self.uuid_index.current_path(note_id)
 
     def locate(self, note_id: UUID) -> Path | None:
         """The absolute path of a note's file, or None if there is none (any more)."""
         try:
-            return self._current_path(note_id).absolute()
+            # Search may ask about many IDs belonging to a different store.
+            return self._current_path(note_id, discover=False).absolute()
         except (NoteNotFoundError, PathTraversalError):
             return None
 
@@ -754,13 +797,20 @@ class NoteStore:
         if not resolved.is_relative_to(root):
             return None
         try:
-            note_id = extract_uuid_from_filename(path.name) or parse_note(read_note_text(path)).id
+            note_id = read_parsed_note(path).id
         except (NoteTooLargeError, ValueError):
             return None
-        known = self.uuid_index.get_path(note_id)
-        if known is None or not known.exists():
-            self.uuid_index.add(note_id, self.notes_dir / resolved.relative_to(root))
-        elif known.resolve() != resolved:
+        known = self.get_note_path(note_id)
+        if (
+            known is None
+            or not known.exists()
+            or (known.resolve() != resolved and not self.uuid_index.is_reserved(note_id))
+        ):
+            # Remember a rejected copy too, so losing the original later cannot
+            # turn that copy into an apparent external rename.
+            self.uuid_index.rebuild()
+            known = self.uuid_index.get_path(note_id)
+        if known is None or known.resolve() != resolved:
             # The ID would lead to the other file, such as the original of a copy or hard link
             logger.warning(f"{path} has the same note ID as {known}")
             return None

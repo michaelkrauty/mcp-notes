@@ -8,7 +8,9 @@ from uuid import UUID
 import pytest
 from vector_core.errors import CircuitBreakerOpenError
 
+from mcp_notes.indexing.indexer import notes_codebase_id
 from mcp_notes.search.engine import NoteSearchEngine
+from mcp_notes.settings import settings
 
 
 @pytest.fixture(autouse=True)
@@ -107,16 +109,19 @@ class TestEnsureVocabularyRegistered:
 
     def test_vocabulary_registered(self, mock_engine):
         """Returns True if vocabulary is registered."""
-        mock_engine.global_vocab.get_codebase_doc_count.return_value = 10
+        owner = notes_codebase_id(mock_engine.note_store.base_dir)
+        counts = mock_engine.global_vocab.get_codebase_doc_count
+        counts.side_effect = lambda key: 10 if key == owner else 0
 
         result = mock_engine._ensure_vocabulary_registered()
 
         assert result is True
-        mock_engine.global_vocab.get_codebase_doc_count.assert_called_once_with("notes")
+        counts.assert_called_once_with(owner)
 
     def test_vocabulary_not_registered(self, mock_engine):
         """Returns False if vocabulary not registered."""
-        mock_engine.global_vocab.get_codebase_doc_count.return_value = 0
+        counts = mock_engine.global_vocab.get_codebase_doc_count
+        counts.side_effect = lambda key: int(key == "notes")
 
         result = mock_engine._ensure_vocabulary_registered()
 
@@ -142,7 +147,6 @@ class TestSearch:
         mock_storage.get_metadata = AsyncMock(return_value=None)
         mock_storage._get_client = AsyncMock(return_value=mock_client)
         mock_storage.get_client = AsyncMock(return_value=mock_client)
-        mock_storage.scroll_points = AsyncMock(return_value=[])
 
         mock_embedder = MagicMock()
         mock_embedder.embed_single_cached = AsyncMock(return_value=[0.1] * 1024)
@@ -204,8 +208,24 @@ class TestSearch:
         results = await mock_engine.search("")
 
         assert len(results) == 0
-        # Should use scroll_points via storage
-        mock_engine.storage.scroll_points.assert_called()
+        mock_engine.global_vocab.get_codebase_doc_count.assert_not_called()
+        mock_engine.storage.scroll_records.assert_called_once()
+
+    @pytest.mark.parametrize("query", ["title:absent", "text title:absent"])
+    async def test_no_matching_title_skips_ranking(self, mock_engine, query):
+        assert await mock_engine.search(query) == []
+        mock_engine.storage.scroll_records.assert_called_once()
+        mock_engine.embedder.embed_single_cached.assert_not_awaited()
+        mock_engine.global_vocab.vectorize_query.assert_not_called()
+
+    async def test_title_matching_uses_unicode_case_folding(self, mock_engine):
+        mock_engine.storage.scroll_records.return_value.__aiter__.return_value = [
+            SimpleNamespace(payload={"note_id": str(UUID(int=1)), "title": "Straße"})
+        ]
+        mock_engine._mock_client.query_points.return_value = SimpleNamespace(points=[])
+        await mock_engine.search("text title:STRASSE")
+        conditions = mock_engine._mock_client.query_points_groups.call_args.kwargs["query_filter"]
+        assert conditions.must[0].match.any == [str(UUID(int=1))]
 
     async def test_search_with_tags_filter(self, mock_engine):
         """Search with tag filter."""
@@ -579,7 +599,6 @@ class TestFilterOnlySearch:
         mock_storage = MagicMock()
         mock_storage._get_client = AsyncMock()
         mock_storage.get_metadata = AsyncMock(return_value=None)
-        mock_storage.scroll_points = AsyncMock(return_value=[])
 
         mock_global_vocab = MagicMock()
         mock_global_vocab.get_codebase_doc_count.return_value = 10
@@ -595,37 +614,24 @@ class TestFilterOnlySearch:
         """Filter by tags without semantic query."""
         await mock_engine.search("tag:important")
 
-        # Should use scroll_points via storage
-        mock_engine.storage.scroll_points.assert_called()
+        conditions = mock_engine.storage.scroll_records.call_args.kwargs["filter_conditions"]
+        assert conditions[0].key == "tags" and conditions[0].match.value == "important"
 
     async def test_filter_only_with_limit(self, mock_engine):
         """Respect limit in filter-only search."""
         await mock_engine.search("tag:test", limit=5)
 
-        # Verify scroll_points was called via storage
-        mock_engine.storage.scroll_points.assert_called()
+        assert mock_engine.storage.scroll_records.call_args.kwargs["limit"] == 5
 
     async def test_filter_only_skips_invalid_uuid(self, mock_engine):
-        """Filter-only search skips results with invalid note_id (line 266-267)."""
-        # Return payload with invalid UUID
-        mock_engine.storage.scroll_points.return_value = [
-            {
-                "note_id": "not-a-valid-uuid",  # Invalid UUID
-                "title": "Bad Note",
-                "tags": [],
-                "content": "Content",
-                "created": "2024-01-01T00:00:00+00:00",
-            },
-            {
-                "note_id": "123e4567-e89b-12d3-a456-426614174000",  # Valid UUID
-                "title": "Good Note",
-                "tags": [],
-                "content": "Content",
-                "created": "2024-01-01T00:00:00+00:00",
-            },
+        """An invalid hit does not count toward the requested number of results."""
+        mock_engine.storage.scroll_records.return_value.__aiter__.return_value = [
+            SimpleNamespace(payload={"note_id": "not-a-valid-uuid", "title": "Bad Note"}),
+            SimpleNamespace(payload={"note_id": str(UUID(int=1)), "title": "Good Note"}),
+            SimpleNamespace(payload={"note_id": str(UUID(int=2)), "title": "Beyond limit"}),
         ]
 
-        results = await mock_engine.search("tag:test")
+        results = await mock_engine.search("tag:test", limit=1)
 
         # Should only return the valid note
         assert len(results) == 1
@@ -871,6 +877,42 @@ class TestStableOrder:
                 point_id = f"fragment-{9 - i}"
             found.append(SimpleNamespace(id=point_id, score=0.5, payload=payload))
         return found
+
+    async def test_stronger_sparse_passage_supplies_the_highlight(self, engine):
+        dense = self.hits([0, 1], fragment=True)
+        dense[0].score = 0.9
+        sparse = self.hits([1], fragment=True)
+        sparse[0].id = "different-fragment"
+        sparse[0].payload["content"] = "direct keyword match"
+
+        def groups(*_, using, **kwargs):
+            hits = dense if using == "dense" else sparse
+            return SimpleNamespace(groups=[SimpleNamespace(hits=[hit]) for hit in hits])
+
+        engine._mock_client.query_points_groups.side_effect = groups
+        results = await engine.search("keyword", limit=1)
+        assert results[0].note.id == UUID(self.NOTES[1])
+        assert results[0].highlights == ["direct keyword match"]
+
+    async def test_default_fusion_honors_the_configured_candidate_pool(self, engine, monkeypatch):
+        # Only a match beyond the default limit of 21 occurs in both lists.
+        monkeypatch.setattr(type(settings), "rrf_prefetch_limit", 25, raising=False)
+        monkeypatch.setattr(type(settings), "rrf_k", 10, raising=False)
+        common = self.hits([1])[0]
+        dense = [
+            SimpleNamespace(id=i, payload={"note_id": self.NOTES[0]}, score=1.0) for i in range(21)
+        ]
+
+        def candidates(*_, using, limit, **kwargs):
+            hits = [*dense, common] if using == "dense" else [common]
+            return SimpleNamespace(points=hits[:limit])
+
+        client = engine._mock_client
+        client.query_points.side_effect = candidates
+        client.query_points_groups.return_value = SimpleNamespace(groups=[])
+        results = await engine.search("keyword", limit=1)
+        assert results[0].note.id == UUID(self.NOTES[1])
+        assert results[0].score == pytest.approx(1 / 32 + 1 / 11)
 
     @pytest.mark.parametrize("fragment", [False, True])
     @pytest.mark.parametrize("degraded", [False, True])

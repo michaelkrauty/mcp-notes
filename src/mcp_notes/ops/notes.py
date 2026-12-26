@@ -10,18 +10,25 @@ Operations:
 - resolve_note: Get the UUID of a note from its file path
 """
 
+import logging
 import os
+from collections.abc import Callable
 from pathlib import Path
 from uuid import UUID
 
 from vector_core.cli_utils import make_list_envelope
 from vector_core.errors import ErrorCode, error_response, is_error_response
 
+from mcp_notes.models import NoteSummary
 from mcp_notes.ops._deps import DEFAULT_DEPS, Deps
 from mcp_notes.ops._mutation import collection_mutation, prepare_collection_mutation
 from mcp_notes.ops.links import get_note_links
 from mcp_notes.ops.versioning import get_note_history
-from mcp_notes.storage.filesystem import NoteNotFoundError
+from mcp_notes.services.note_service import save_update
+from mcp_notes.settings import settings
+from mcp_notes.storage.filesystem import NoteNotFoundError, NoteStore
+
+logger = logging.getLogger(__name__)
 
 
 @collection_mutation
@@ -150,13 +157,57 @@ async def delete_note(note_id: str, *, deps: Deps = DEFAULT_DEPS) -> dict:
     return result.to_dict()
 
 
+async def update_metadata(
+    store: NoteStore,
+    matches: list[NoteSummary],
+    deps: Deps,
+    *,
+    tags: Callable[[NoteSummary], list[str]] | None = None,
+    category: Callable[[NoteSummary], str] | None = None,
+) -> dict:
+    """Version each bulk edit and reindex saved files even after a partial failure."""
+    if not matches:
+        return {"updated_count": 0}
+    git = deps.get_git()
+    indexer = await deps.get_indexer()
+    updated = 0
+    try:
+        for summary in matches:
+            result = save_update(
+                store,
+                git,
+                summary.id,
+                tags=tags(summary) if tags else None,
+                category=category(summary) if category else None,
+                expected=summary,
+            )
+            if result.note is not None:
+                updated += 1
+            if not result.success:
+                result.metadata["updated_count"] = updated
+                return result.to_dict()
+    finally:
+        if updated:
+            try:
+                await indexer.index_all(retry_timeout=settings.interactive_retry_timeout)
+            except Exception as e:
+                logger.warning(f"Failed to index updated notes: {e}")
+    return {"updated_count": updated}
+
+
 async def delete_notes(targets: list[str], *, deps: Deps = DEFAULT_DEPS) -> dict:
     """Delete notes by UUID or file path, but none if one of them does not exist."""
     note_ids = _resolve(targets, deps)
     if isinstance(note_ids, dict):
         return note_ids
     store = deps.get_store()
-    if missing := [note_id for note_id in note_ids if store.locate(UUID(note_id)) is None]:
+    missing = [note_id for note_id in note_ids if store.locate(UUID(note_id)) is None]
+    if missing:
+        # A manual import does not touch the index. Discover once for the whole
+        # batch, rather than scanning the tree for every unknown UUID.
+        store.uuid_index.rebuild()
+        missing = [note_id for note_id in missing if store.locate(UUID(note_id)) is None]
+    if missing:
         return error_response(ErrorCode.NOTE_NOT_FOUND, f"Note not found: {', '.join(missing)}")
     deleted: list[dict] = []
     for note_id in note_ids:

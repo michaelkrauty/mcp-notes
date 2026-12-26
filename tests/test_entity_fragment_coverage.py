@@ -12,7 +12,10 @@ from vector_core.embeddings.sparse import SparseVector
 from vector_core.storage.embedding_fragments import fragment_point, upsert_fragment_group
 from vector_core.storage.hybrid import SearchResult as HybridResult
 
+from mcp_notes.ops import Deps
+from mcp_notes.ops.search import search_notes
 from mcp_notes.search.engine import NoteSearchEngine
+from mcp_notes.storage.filesystem import NoteStore
 
 
 def entity_source(entity_type, entity_id, body):
@@ -195,6 +198,75 @@ async def test_mixed_markerless_legacy_entities_survive_sparse_fallback(isolated
     assert all("Complete canonical" in result.note.excerpt for result in results)
     assert all(any("TAIL_MARKER" in text for text in result.highlights) for result in results)
     client.retrieve.assert_not_awaited()
+
+
+@pytest.mark.parametrize("mode", ["note", "chunk"])
+async def test_filter_only_limit_counts_valid_records_of_type(isolated_entity_engine, mode):
+    engine, storage, _, collection = isolated_entity_engine
+    client = await storage.get_client()
+    target = uuid4()
+    rows = [(kind, note_id) for note_id in ("invalid", str(target)) for kind in ("note", "chunk")]
+    await client.upsert(
+        collection,
+        points=[
+            PointStruct(id=i, payload={"type": kind, "note_id": note_id}, vector={"dense": [1, 0]})
+            for i, (kind, note_id) in enumerate(rows)
+        ],
+    )
+    results = await engine.search("", mode=mode, limit=1)
+    assert [(hit.note.id, hit.result_type) for hit in results] == [(target, mode)]
+
+
+@pytest.mark.parametrize(
+    ("query", "mode"),
+    [("tag:red", "both"), ("title:match", "both"), ("word", "note"), ("word title:match", "both")],
+)
+async def test_malformed_notes_do_not_hide_later_matches(isolated_entity_engine, query, mode):
+    engine, storage, _, collection = isolated_entity_engine
+    client = await storage.get_client()
+    target = uuid4()
+    payload = {"type": "note", "title": "Match", "tags": ["red"]}
+    rows = [
+        {"note_id": 23},
+        {"note_id": str(uuid4()), "tags": "red"},
+        {"note_id": str(uuid4()), "title": None},
+        {"note_id": str(uuid4()), "content": 1},
+        {"note_id": str(uuid4()), "created": 1},
+        {"note_id": str(target)},
+    ]
+    await client.upsert(
+        collection,
+        points=[
+            PointStruct(id=i, payload={**payload, **row}, vector={"dense": [1, 0]})
+            for i, row in enumerate(rows, 1)
+        ],
+    )
+    results = await engine.search(query, mode=mode, limit=1)
+    assert [hit.note.id for hit in results] == [target]
+
+
+@pytest.mark.parametrize("orphan", [False, True])
+async def test_note_fragment_requires_a_matching_owner(isolated_entity_engine, tmp_path, orphan):
+    engine, storage, embedder, collection = isolated_entity_engine
+    store = NoteStore(tmp_path / "local")
+    note = store.create("Local", "body")
+    points = await fragment_point(
+        embedder,
+        point_id=generate_point_id(f"note:{note.id}"),
+        payload={"type": "note", "note_id": str(note.id), "title": "Other", "notes_root": "other"},
+        text="ordinary prefix " * 20 + "TAIL_MARKER",
+        sparse=SparseVector(indices=[], values=[]),
+        vectorize=lambda text: SparseVector(indices=[42], values=[1.0]),
+    )
+    client = await storage.get_client()
+    await client.upsert(collection, points=points[1:] if orphan else points)
+    embedder.embed_single_cached = AsyncMock(
+        side_effect=CircuitBreakerOpenError("isolated", retry_after=1.0)
+    )
+    deps = Deps(get_store=lambda: store, get_search=AsyncMock(return_value=engine))
+    hits = (await search_notes("word", deps=deps))["results"]
+    assert len(hits) == 1 and hits[0]["title"] == "Other" and hits[0]["path"] is None
+    assert (await search_notes("word", files=True, deps=deps))["results"] == []
 
 
 @pytest.mark.parametrize("degraded", [False, True])

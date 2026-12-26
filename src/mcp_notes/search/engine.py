@@ -5,6 +5,7 @@ import logging
 import re
 from collections.abc import Callable, Iterable, Sequence
 from datetime import datetime
+from itertools import islice
 from typing import Any, Literal, cast
 from uuid import UUID
 
@@ -21,16 +22,13 @@ from qdrant_client.models import (
     PayloadField,
     Prefetch,
     Range,
+    Record,
     ScoredPoint,
 )
 from qdrant_client.models import (
     SparseVector as QdrantSparseVector,
 )
-from vector_core import (
-    EmbeddingClient,
-    QdrantStorage,
-    generate_collection_name,
-)
+from vector_core import EmbeddingClient, QdrantStorage
 from vector_core.embeddings.client import CircuitBreakerOpenError
 from vector_core.embeddings.global_vocab import GlobalVocabulary
 from vector_core.embeddings.sparse import SparseVector
@@ -40,7 +38,12 @@ from vector_core.storage.embedding_migration import active_embedding_collection
 from vector_core.storage.hybrid import HybridSearcher
 from vector_core.storage.hybrid import SearchResult as HybridResult
 
-from mcp_notes.indexing.indexer import NOTES_CODEBASE_ID, NoteIndexer
+from mcp_notes.indexing.indexer import (
+    NOTES_ROOT_KEY,
+    NoteIndexer,
+    notes_codebase_id,
+    notes_collection_name,
+)
 from mcp_notes.models import SearchResults
 from mcp_notes.search.converters import convert_payload
 from mcp_notes.search.filters import SearchFilters, filters_to_qdrant, parse_search_query
@@ -117,15 +120,13 @@ class NoteSearchEngine:
     def collection_name(self) -> str:
         """Get collection name."""
         if self._collection_name is None:
-            self._collection_name = settings.collection_name or generate_collection_name(
-                str(self.note_store.base_dir),
-                prefix=settings.collection_prefix,
-            )
+            self._collection_name = notes_collection_name(self.note_store.base_dir)
         return self._collection_name
 
     def _ensure_vocabulary_registered(self) -> bool:
         """Check if GlobalVocabulary has notes codebase registered."""
-        if self.global_vocab.get_codebase_doc_count(NOTES_CODEBASE_ID) > 0:
+        owner = notes_codebase_id(self.note_store.base_dir)
+        if self.global_vocab.get_codebase_doc_count(owner) > 0:
             return True
         logger.warning("GlobalVocabulary not registered for notes, sparse search may be limited")
         return False
@@ -201,7 +202,6 @@ class NoteSearchEngine:
         """
         collection, readiness_error = await self._readable_collection()
         limit = limit or settings.search_limit_default
-        self._ensure_vocabulary_registered()
 
         # Parse query filters, which are about notes and just text in other searches
         others = type_filter in {"fact", "glossary"}
@@ -214,17 +214,23 @@ class NoteSearchEngine:
         filters.add_tags(tags)
         if category:
             filters.set_category(category)
-        filters.after = after or filters.after
-        filters.before = before or filters.before
+        filters.narrow_dates(after, before)
+
+        qdrant_filters = await self._filter_conditions(collection, filters)
+        if qdrant_filters is None:
+            return SearchResults()
+        if domain:
+            qdrant_filters.append(FieldCondition(key="domain", match=MatchValue(value=domain)))
 
         # If no semantic query, fall back to listing
         if not filters.query.strip():
             return await self._filter_only_search(
-                filters, mode, limit, type_filter, domain, collection=collection
+                collection, qdrant_filters, mode, limit, type_filter
             )
 
-        # Build Qdrant filters first (shared between hybrid and sparse-only)
-        qdrant_filters = await self._filter_conditions(collection, filters)
+        if not others:
+            self._ensure_vocabulary_registered()
+
         rollup_notes = type_filter == "note" or (mode == "note" and type_filter in {None, "all"})
         group_by = (
             "note_id"
@@ -236,20 +242,17 @@ class NoteSearchEngine:
 
         qdrant_filters.extend(self._semantic_type_filters(mode, type_filter))
 
-        # Add domain filter for glossary
-        if domain:
-            qdrant_filters.append(FieldCondition(key="domain", match=MatchValue(value=domain)))
-
         # Fuse more candidates than requested, as each ranking misses some of the other's
         fetch_limit = max(limit * 3, limit + 20)
         point_list, degraded = await self._query_hits(
             collection, filters.query, qdrant_filters, fetch_limit, group_by, readiness_error
         )
-        winners = [
+        valid = (
             point
             for point in point_list
             if convert_payload(point.payload or {}, point.score or 0.0) is not None
-        ][:limit]
+        )
+        winners = list(islice(valid, limit))
         display_payloads = await self._entity_display_payloads(collection, winners)
 
         results = SearchResults()
@@ -262,23 +265,25 @@ class NoteSearchEngine:
                 or payload.get("definition", "")
             )
             highlights = self._extract_highlights(content, filters.query) if content else []
+            payload = display_payloads.get(point.id, payload)
             if rollup_notes:
                 payload = {**payload, "type": "note"}
-            payload = display_payloads.get(point.id, payload)
             result = convert_payload(payload, point.score or 0.0, highlights)
             if result is None:
                 continue
             results.append(result)
         return results
 
-    async def _filter_conditions(self, collection: str, filters: SearchFilters) -> list[Condition]:
-        """What a point must match to be ranked at all.
+    async def _filter_conditions(
+        self, collection: str, filters: SearchFilters
+    ) -> list[Condition] | None:
+        """What a point must match to be ranked, or None if no point can match.
 
         Filtering the best matches instead would miss every match that ranks
         below them.
         """
         conditions = filters_to_qdrant(filters)
-        if title := (filters.title_contains or "").lower():
+        if title := (filters.title_contains or "").casefold():
             summaries = self.storage.scroll_records(
                 collection,
                 [*conditions, FieldCondition(key="type", match=MatchValue(value="note"))],
@@ -287,8 +292,11 @@ class NoteSearchEngine:
             found = set()
             async for record in summaries:
                 payload = record.payload or {}
-                if title in payload.get("title", "").lower():
-                    found.add(payload["note_id"])
+                note_id, text = payload.get("note_id"), payload.get("title")
+                if isinstance(note_id, str) and isinstance(text, str) and title in text.casefold():
+                    found.add(note_id)
+            if not found:
+                return None
             conditions.append(FieldCondition(key="note_id", match=MatchAny(any=sorted(found))))
         return conditions
 
@@ -337,7 +345,7 @@ class NoteSearchEngine:
             if group_by:
                 if group_by == "embedding_fragment.parent_id":
                     return await self._source_query_hits(
-                        collection, conditions, sparse_vector, dense_vector, fetch_limit
+                        collection, conditions, sparse_vector, dense_vector, prefetch_limit
                     ), False
                 point_list = await HybridSearcher(
                     self.storage, dense_weight=1.0, sparse_weight=1.0
@@ -469,25 +477,37 @@ class NoteSearchEngine:
                 HybridResult(id=cast(int | str, hit.id), score=hit.score, payload=hit.payload or {})
                 for hit in ranked[0]
             ]
-        fused = reciprocal_rank_fusion(ranked, key=_source_id, limit=limit)
-        return [
-            HybridResult(
-                id=cast(int | str, result.item.id),
-                score=result.score,
-                payload=result.item.payload or {},
+        fused = reciprocal_rank_fusion(ranked, key=_source_id, limit=limit, k=settings.rrf_k)
+        results = []
+        for result in fused:
+            # RRF's first-seen item is always dense when both modalities found
+            # the source. Show its strongest passage instead, dense first on ties.
+            branch, rank = min(result.ranks.items(), key=lambda pair: pair[1])
+            hit = ranked[branch][rank - 1]
+            results.append(
+                HybridResult(
+                    id=cast(int | str, hit.id), score=result.score, payload=hit.payload or {}
+                )
             )
-            for result in fused
-        ]
+        return results
 
     async def _entity_display_payloads(
-        self, collection: str, winners: Sequence[ScoredPoint | HybridResult]
+        self, collection: str, winners: Sequence[ScoredPoint | HybridResult | Record]
     ) -> dict[int | str | UUID, dict]:
-        """Hydrate canonical entity fields once while retaining each winning dense snippet."""
+        """Hydrate entity fields and note ownership while retaining each winning snippet."""
         parents = {}
         for point in winners:
-            if (point.payload or {}).get("type") not in {"fact", "glossary"}:
+            payload = point.payload or {}
+            if payload.get("type") in ("note", "chunk"):
+                # Derived fragments can omit the root. Older chunks use a boolean
+                # instead of a lineage marker and have no parent to look up.
+                if payload.get(NOTES_ROOT_KEY) is not None or not isinstance(
+                    payload.get("embedding_fragment"), dict
+                ):
+                    continue
+            elif payload.get("type") not in ("fact", "glossary"):
                 continue
-            marker = fragment_marker(point.payload or {})
+            marker = fragment_marker(payload)
             if marker is not None and marker["index"] > 0:
                 parents[point.id] = marker["parent_id"]
         if not parents:
@@ -499,6 +519,8 @@ class NoteSearchEngine:
             with_vectors=False,
             with_payload=[
                 "type",
+                "note_id",
+                NOTES_ROOT_KEY,
                 "fact_id",
                 "subject",
                 "predicate",
@@ -521,13 +543,11 @@ class NoteSearchEngine:
         for point in winners:
             if point.id not in parents:
                 continue
-            parent = canonical.get(parents[point.id])
-            if parent is None:
-                raise ValueError("Winning embedding fragment has no canonical entity")
+            parent = canonical.get(parents[point.id], {})
             child = point.payload or {}
             marker = fragment_marker(child)
             parent_marker = fragment_marker(parent)
-            entity_key = f"{child['type']}_id"
+            entity_key = "note_id" if child["type"] == "chunk" else f"{child['type']}_id"
             if (
                 marker is None
                 or parent_marker is None
@@ -538,6 +558,11 @@ class NoteSearchEngine:
                 or not child.get(entity_key)
                 or parent.get(entity_key) != child[entity_key]
             ):
+                if entity_key == "note_id":
+                    # An orphan still has a searchable snippet. Give it a nonmatching
+                    # owner, not the absent marker of a legacy note locatable by UUID.
+                    hydrated[point.id] = {**child, NOTES_ROOT_KEY: ""}
+                    continue
                 raise ValueError("Winning embedding fragment has no matching canonical source")
             display = {key: value for key, value in parent.items() if key != "embedding_fragment"}
             hydrated[point.id] = {**child, **display}
@@ -545,37 +570,19 @@ class NoteSearchEngine:
 
     async def _filter_only_search(
         self,
-        filters: SearchFilters,
+        collection: str,
+        qdrant_filters: list[Condition],
         mode: Literal["note", "chunk", "both"],
         limit: int,
-        type_filter: Literal["note", "chunk", "glossary", "fact", "all"] | None = None,
-        domain: str | None = None,
-        *,
-        collection: str | None = None,
+        type_filter: Literal["note", "chunk", "glossary", "fact", "all"] | None,
     ) -> SearchResults:
         """Search using filters only (no semantic query)."""
-        collection = collection or (await self._readable_collection())[0]
-        qdrant_filters = await self._filter_conditions(collection, filters)
+        # Without text, list summaries unless a specific record type was requested.
+        if type_filter is None or type_filter == "all":
+            type_filter = "chunk" if mode == "chunk" else "note"
+        qdrant_filters.append(FieldCondition(key="type", match=MatchValue(value=type_filter)))
 
-        # Add type filter
-        if type_filter == "glossary":
-            qdrant_filters.append(FieldCondition(key="type", match=MatchValue(value="glossary")))
-        elif type_filter == "fact":
-            qdrant_filters.append(FieldCondition(key="type", match=MatchValue(value="fact")))
-        elif type_filter == "note":
-            qdrant_filters.append(FieldCondition(key="type", match=MatchValue(value="note")))
-        elif type_filter == "chunk":
-            qdrant_filters.append(FieldCondition(key="type", match=MatchValue(value="chunk")))
-        elif type_filter is None or type_filter == "all":
-            # Default to note-level for filter-only
-            if mode in ("note", "both"):
-                qdrant_filters.append(FieldCondition(key="type", match=MatchValue(value="note")))
-
-        # Add domain filter for glossary
-        if domain:
-            qdrant_filters.append(FieldCondition(key="domain", match=MatchValue(value=domain)))
-
-        points = await self.storage.scroll_points(
+        points = self.storage.scroll_records(
             collection,
             filter_conditions=[
                 *qdrant_filters,
@@ -586,15 +593,16 @@ class NoteSearchEngine:
                 ),
             ],
             limit=limit,
-            max_results=limit,
         )
 
-        # Convert using unified converter (score=1.0 for filter-only matches)
+        # An invalid record must not consume a result slot or hide the next page.
         results = SearchResults()
-        for payload in points:
-            result = convert_payload(payload, score=1.0)
+        async for point in points:
+            result = convert_payload(point.payload or {}, score=1.0)
             if result is not None:
                 results.append(result)
+                if len(results) == limit:
+                    break
         return results
 
     def _extract_highlights(self, content: str, query: str, max_highlights: int = 3) -> list[str]:
@@ -730,6 +738,7 @@ class NoteSearchEngine:
             with_vectors=False,
         )
         payloads = {record.id: record.payload or {} for record in records}
+        payloads.update(await self._entity_display_payloads(collection, records))
         for point_id, score in winners:
             result = convert_payload({**payloads.get(point_id, {}), "type": "note"}, score)
             if result is not None:

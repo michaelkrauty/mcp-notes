@@ -31,7 +31,7 @@ from vector_core.storage.embedding_fragments import is_derived_fragment
 from vector_core.storage.embedding_sources import stored_embedding_text
 
 from mcp_notes.indexing.chunker import chunk_note, generate_note_summary
-from mcp_notes.indexing.indexer import NOTES_CODEBASE_ID, NoteIndexer
+from mcp_notes.indexing.indexer import NoteIndexer
 from mcp_notes.indexing.migration import ensure_notes_collection
 from mcp_notes.search.engine import NoteSearchEngine
 from mcp_notes.services.note_service import NoteService
@@ -186,7 +186,7 @@ async def assert_only_keeper_indexed(process, keeper, doomed):
         if payload.get("type") in {"note", "chunk"} and not is_derived_fragment(payload)
     ]
     doc_freq = {token: freq for token, freq in vocab._get_doc_freq().items() if freq}
-    contribution = (vocab.get_codebase_doc_count(NOTES_CODEBASE_ID), doc_freq)
+    contribution = (vocab.get_codebase_doc_count(process.indexer.codebase_id), doc_freq)
     assert contribution == registration(on_disk) == registration(stored)
 
 

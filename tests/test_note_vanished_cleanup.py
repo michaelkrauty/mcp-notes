@@ -25,7 +25,7 @@ from vector_core.storage.embedding_sources import stored_embedding_text
 
 from mcp_notes.indexing import indexer as indexer_module
 from mcp_notes.indexing.chunker import chunk_note, generate_note_summary
-from mcp_notes.indexing.indexer import NOTES_CODEBASE_ID, NoteIndexer
+from mcp_notes.indexing.indexer import NoteIndexer
 from mcp_notes.indexing.migration import ensure_notes_collection
 from mcp_notes.search.engine import NoteSearchEngine
 from mcp_notes.settings import settings
@@ -76,7 +76,7 @@ async def notes(tmp_path, monkeypatch):
 def contribution(vocab):
     """The notes document count and every non-zero document frequency."""
     doc_freq = {token: freq for token, freq in vocab._get_doc_freq().items() if freq}
-    return vocab.get_codebase_doc_count(NOTES_CODEBASE_ID), doc_freq
+    return vocab.total_docs, doc_freq
 
 
 def registration(token_sets):
@@ -285,7 +285,7 @@ async def test_empty_notes_directory_removes_nothing_unless_forced(notes, caplog
     assert "No notes found" in caplog.text
     # Kept, so still registered as stored.
     assert contribution(vocab) == registration(await stored_token_sets(indexer))
-    assert vocab.get_codebase_doc_count(NOTES_CODEBASE_ID) > 0
+    assert vocab.get_codebase_doc_count(indexer.codebase_id) > 0
 
     # A forced reindex is explicit intent.
     status = await indexer.index_all(force=True)

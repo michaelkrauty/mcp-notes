@@ -3,94 +3,80 @@
 # Application imports must follow the environment setup.
 # ruff: noqa: PLC0415, PLR0915
 
+import asyncio
 import atexit
 import os
+from contextlib import asynccontextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory, gettempdir
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import uuid4
 
-# Override ambient data paths before settings imports. Service endpoints may
-# be explicitly opted into, but tests and their subprocesses always own their
-# caches, vocabulary, shared stores, and default note directory.
+import httpx
+import pytest
+
+# Pydantic matches environment names case-insensitively. Remove every spelling
+# before setting defaults, including credentials and shared collection names.
+for key in list(os.environ):
+    if key.upper().startswith(("VECTOR_", "NOTES_", "GIT_")) or key.upper() in {
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+    }:
+        del os.environ[key]
+
+# Stdio subprocesses inherit HOME but not necessarily the service settings.
 _TEST_DATA = TemporaryDirectory(prefix="mcp-notes-tests-")
 TEST_DATA_DIR = Path(_TEST_DATA.name)
 atexit.register(_TEST_DATA.cleanup)
-for variable, directory in (
-    ("VECTOR_CACHE_DIR", "cache"),
-    ("VECTOR_SHARED_DATA_DIR", "shared"),
-    ("NOTES_DIR", "notes"),
-):
-    os.environ[variable] = str(TEST_DATA_DIR / directory)
-os.environ.setdefault("VECTOR_EMBEDDING_URL", "http://127.0.0.1:1")
-os.environ.setdefault("VECTOR_QDRANT_URL", "http://127.0.0.1:1")
-# Every test collection is named after its own temporary directory. A shared
-# collection name from the environment would make tests write into, and their
-# teardown delete, a collection that is not theirs.
-os.environ.pop("VECTOR_COLLECTION_NAME", None)
-# Never read the host's embedding profiles.
-os.environ["VECTOR_EMBEDDING_CONFIG"] = ""
-os.environ.pop("VECTOR_EMBEDDING_PROFILE_NAME", None)
-# An unavailable service fails at once instead of being waited for.
-os.environ["VECTOR_EMBEDDING_DOCUMENT_RETRY_TIMEOUT_SECONDS"] = "0"
-os.environ["VECTOR_EMBEDDING_QUERY_RETRY_TIMEOUT_SECONDS"] = "0"
-
-# Settings read the environment once, at import, and an unset embedding
-# dimension leaves collection creation raising "embedding_dim not yet
-# initialized" for any test that stores a vector. The suite therefore needs a
-# dimension established before anything imports the settings object, which is
-# why this runs at the top of the root conftest.
-#
-# It cannot simply be a constant. Leaving the dimension unset is what lets the
-# library auto-detect it from the first embedding call, so hardcoding one would
-# silently pin the suite to a width the configured service may not return, and
-# every collection built from it would be incompatible. So: ask the service.
-# One request settles both questions this suite needs answered: whether the
-# service is usable at all, and how wide its vectors are.
-
-_FALLBACK_EMBEDDING_DIM = 128
+_QDRANT_URL = os.environ.get("MCP_NOTES_TEST_QDRANT_URL", "").strip().rstrip("/")
+_EMBEDDING_URL = (
+    os.environ.get("MCP_NOTES_TEST_EMBEDDING_URL", "").strip().rstrip("/").removesuffix("/v1")
+)
+_EMBEDDING_MODEL = os.environ.get("MCP_NOTES_TEST_EMBEDDING_MODEL", "").strip()
+# An unsupported scheme fails before opening a socket, even on a host with local services.
+_OFFLINE = "offline://disabled"
+os.environ.update(
+    HOME=str(TEST_DATA_DIR),
+    XDG_CONFIG_HOME=str(TEST_DATA_DIR / ".config"),
+    XDG_CACHE_HOME=str(TEST_DATA_DIR / ".cache"),
+    XDG_DATA_HOME=str(TEST_DATA_DIR / ".local/share"),
+    GIT_CONFIG_NOSYSTEM="1",
+    NOTES_DIR=str(TEST_DATA_DIR / "notes"),
+    VECTOR_CACHE_DIR=str(TEST_DATA_DIR / "cache"),
+    VECTOR_SHARED_DATA_DIR=str(TEST_DATA_DIR / "shared"),
+    VECTOR_EMBEDDING_CONFIG="",
+    VECTOR_QDRANT_URL=_QDRANT_URL or _OFFLINE,
+    VECTOR_EMBEDDING_MODEL=_EMBEDDING_MODEL,
+    VECTOR_EMBEDDING_DOCUMENT_RETRY_TIMEOUT_SECONDS="0",
+    VECTOR_EMBEDDING_QUERY_RETRY_TIMEOUT_SECONDS="0",
+)
 
 
 def _probe_embedding_service() -> int | None:
-    """Return the configured service's embedding width, or None if unusable.
-
-    Deliberately a real embedding request rather than a liveness ping: a
-    service can serve /v1/models while rejecting the configured model, and a
-    ping cannot report a dimension. Any failure means the full-stack tests
-    could not have run anyway.
-    """
-    url = os.environ.get("VECTOR_EMBEDDING_URL", "http://localhost:8080")
-    model = os.environ.get("VECTOR_EMBEDDING_MODEL", "")
+    """Check the selected model and get its width before any settings are cached."""
+    if not _EMBEDDING_URL:
+        return None
     try:
-        import httpx
-
         response = httpx.post(
-            f"{url.rstrip('/')}/v1/embeddings",
-            json={"model": model, "input": "probe"},
+            f"{_EMBEDDING_URL}/v1/embeddings",
+            json={"model": _EMBEDDING_MODEL, "input": "probe"},
             timeout=10.0,
         )
         if response.status_code != 200:
             return None
-        return len(response.json()["data"][0]["embedding"]) or None
-    except Exception:
+        vector = response.json()["data"][0]["embedding"]
+        return len(vector) if isinstance(vector, list) and vector else None
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError, LookupError, TypeError):
         return None
 
 
-EMBEDDING_DIM_FROM_SERVICE = (
-    None if os.environ.get("VECTOR_EMBEDDING_DIM") else _probe_embedding_service()
-)
+# Never pair a real endpoint with the fallback width used by offline tests.
+EMBEDDING_DIM_FROM_SERVICE = _probe_embedding_service()
+os.environ["VECTOR_EMBEDDING_URL"] = _EMBEDDING_URL if EMBEDDING_DIM_FROM_SERVICE else _OFFLINE
+os.environ["VECTOR_EMBEDDING_DIM"] = str(EMBEDDING_DIM_FROM_SERVICE or 128)
 
-# An explicitly exported dimension always wins: a developer pointing the suite
-# at a specific service has already said what width to expect.
-os.environ.setdefault(
-    "VECTOR_EMBEDDING_DIM",
-    str(EMBEDDING_DIM_FROM_SERVICE or _FALLBACK_EMBEDDING_DIM),
-)
-
-import asyncio  # noqa: E402 - must follow the environment default above
-from contextlib import asynccontextmanager  # noqa: E402
-from types import SimpleNamespace  # noqa: E402
-from unittest.mock import AsyncMock  # noqa: E402
-
-import pytest  # noqa: E402 - must follow the environment default above
 from vector_core.settings import settings as _vector_settings  # noqa: E402
 
 vars(_vector_settings)  # Read the environment now, before a test changes it.
@@ -108,31 +94,12 @@ def isolated_embedding_settings(monkeypatch):
 
 
 def qdrant_and_embeddings_available() -> bool:
-    """Whether the full stack can actually serve these tests.
-
-    The embedding half is checked by embedding something, not by pinging
-    /v1/models: a service can list models while rejecting the configured one,
-    and only a real response reveals the vector width. That width has to match
-    what settings expect, because a mismatch fails every upsert for reasons
-    that say nothing about the code under test.
-    """
-    import httpx
-
-    from mcp_notes.settings import settings
-
+    """Only probe Qdrant for a full stack the caller explicitly selected."""
+    if not _QDRANT_URL or not EMBEDDING_DIM_FROM_SERVICE:
+        return False
     try:
-        if httpx.get(f"{settings.qdrant_url}/collections", timeout=2.0).status_code != 200:
-            return False
-
-        response = httpx.post(
-            f"{settings.embedding_url.rstrip('/')}/v1/embeddings",
-            json={"model": settings.embedding_model, "input": "probe"},
-            timeout=10.0,
-        )
-        if response.status_code != 200:
-            return False
-        return len(response.json()["data"][0]["embedding"]) == settings.embedding_dim
-    except Exception:
+        return httpx.get(f"{_QDRANT_URL}/collections", timeout=2.0).status_code == 200
+    except (httpx.HTTPError, httpx.InvalidURL):
         return False
 
 
@@ -175,7 +142,10 @@ def claim_notes_test_collection(notes_dir: Path) -> str:
 
     from mcp_notes.settings import settings  # noqa: PLC0415
 
-    if not Path(notes_dir).resolve().is_relative_to(Path(gettempdir()).resolve()):
+    path = notes_dir.resolve()
+    if path.is_relative_to(TEST_DATA_DIR.resolve()) or not path.is_relative_to(
+        Path(gettempdir()).resolve()
+    ):
         raise RuntimeError(f"Refusing a test collection for non-temporary {notes_dir}")
     return _claim(generate_collection_name(str(notes_dir), prefix=settings.collection_prefix))
 
@@ -204,7 +174,7 @@ async def delete_test_collection(logical_name: str) -> None:
     from qdrant_client.models import DeleteAlias, DeleteAliasOperation  # noqa: PLC0415
     from vector_core.storage.qdrant import QdrantStorage  # noqa: PLC0415
 
-    storage = QdrantStorage()
+    storage = QdrantStorage(url=_QDRANT_URL or _OFFLINE)
     try:
         client = await storage.get_client()
         alias = f"{logical_name}__active"
@@ -239,6 +209,9 @@ def delete_test_collection_sync(logical_name: str) -> None:
     Runs on its own thread and event loop so it neither depends on nor
     disturbs a loop the test may have left behind.
     """
+    if not _QDRANT_URL:
+        return
+
     import threading  # noqa: PLC0415
 
     thread = threading.Thread(
@@ -382,25 +355,20 @@ async def offline_collection(request, tmp_path, monkeypatch, offline_identity_re
 
 
 @pytest.fixture
-def tmp_notes_dir(tmp_path, monkeypatch):
+def tmp_notes_dir(tmp_path, monkeypatch, request):
     """Create temporary notes directory and configure settings."""
-    notes_dir = tmp_path / "notes"
+    notes_dir = tmp_path / f"notes_{uuid4().hex[:12]}"
     notes_dir.mkdir()
 
     # Patch settings to use temp directory
     monkeypatch.setenv("NOTES_DIR", str(notes_dir))
 
     # Reset GlobalVocabulary singleton from vector-core (must be done BEFORE mcp-notes singletons)
-    # Also unregister "notes" codebase to clear stale data from shared DB
     from vector_core.embeddings.global_vocab import GlobalVocabulary
 
+    from mcp_notes.indexing.indexer import notes_codebase_id
+
     GlobalVocabulary.reset_instance()
-    # Get fresh instance and clear any stale "notes" registration from shared DB
-    vocab = GlobalVocabulary.get_instance()
-    try:
-        vocab.unregister_codebase("notes")
-    except Exception:
-        pass  # May not exist, that's fine
 
     # Reset global instances in singletons module
     import mcp_notes.singletons as singletons_module
@@ -446,13 +414,16 @@ def tmp_notes_dir(tmp_path, monkeypatch):
     singletons_module._fact_indexer.reset()
     singletons_module._note_service.reset()  # CRITICAL: Must reset to use new store
 
-    # Track collection name for cleanup
-    collection_name = claim_notes_test_collection(notes_dir)
+    # An in-memory collection has no counterpart to clean up on the server.
+    collection_name = None
+    if _QDRANT_URL and "offline_collection" not in request.fixturenames:
+        collection_name = claim_notes_test_collection(notes_dir)
 
     yield notes_dir
 
     # Cleanup: delete the test collection, its alias and generations from Qdrant
-    delete_test_collection_sync(collection_name)
+    if collection_name is not None:
+        delete_test_collection_sync(collection_name)
 
     # Restore sync singleton state using set_instance
     singletons_module._note_store.set_instance(original_store)
@@ -469,7 +440,7 @@ def tmp_notes_dir(tmp_path, monkeypatch):
     singletons_module._fact_indexer.reset()
     singletons_module._note_service.reset()
 
-    # Reset GlobalVocabulary to clear test data
+    GlobalVocabulary.get_instance().unregister_codebase(notes_codebase_id(notes_dir))
     GlobalVocabulary.reset_instance()
 
     settings.dir = original_notes_dir
@@ -510,32 +481,15 @@ This note has YAML frontmatter.
 
 
 def pytest_sessionfinish(session, exitstatus):
-    """Clean up orphaned collections at end of test session."""
-    from vector_core.storage.qdrant import QdrantStorage
+    """Retry only this session's claims. Other pytest paths are not ours."""
 
     async def cleanup():
         # Collections whose teardown did not run or did not succeed
         for logical_name in sorted(_PENDING_TEST_COLLECTIONS):
             await delete_test_collection(logical_name)
-        storage = QdrantStorage()
-        try:
-            collections = await storage.list_collections(prefix="notes_")
-            for col in collections:
-                # Clean up collections for temp paths
-                try:
-                    metadata = await storage.get_metadata(col)
-                    if metadata and metadata.get("codebase_path", "").startswith("/tmp/pytest"):
-                        await storage.delete_collection(col)
-                except Exception:
-                    pass
-        except Exception:
-            pass
-        finally:
-            await storage.close()
 
     try:
-        asyncio.run(cleanup())
-    except Exception:
-        pass
+        if _QDRANT_URL and _PENDING_TEST_COLLECTIONS:
+            asyncio.run(cleanup())
     finally:
         _TEST_DATA.cleanup()

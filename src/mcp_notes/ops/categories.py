@@ -10,9 +10,10 @@ from collections import Counter
 from vector_core.cli_utils import make_list_envelope
 from vector_core.errors import ErrorCode, error_response
 
+from mcp_notes.models import NoteSummary
 from mcp_notes.ops._deps import DEFAULT_DEPS, Deps
 from mcp_notes.ops._mutation import collection_mutation, prepare_collection_mutation, preview
-from mcp_notes.settings import settings
+from mcp_notes.ops.notes import update_metadata
 from mcp_notes.storage.slugify import slugify_category_path
 
 
@@ -55,30 +56,9 @@ async def move_category(
     if dry_run:
         return preview(matches)
 
-    git = deps.get_git()
-    indexer = await deps.get_indexer()
-    for summary in matches:
+    def moved(summary: NoteSummary) -> str:
         assert summary.category is not None
         # Replace prefix (preserve the child suffix)
-        new_category = new_norm + summary.category[len(old_norm) :]
+        return new_norm + summary.category[len(old_norm) :]
 
-        old_note_path = store.get_note_path(summary.id)
-        store.update(
-            note_id=summary.id,
-            category=new_category,
-        )
-        new_note_path = store.get_note_path(summary.id)
-
-        # A category change moves the note's file on disk, so record it
-        # as a git move. Committing it as a plain update would stage the
-        # new path without removing the old, leaving the note in history
-        # at BOTH paths and the working tree dirty with an unstaged
-        # deletion. Mirrors NoteService.update's move detection.
-        if old_note_path and new_note_path and old_note_path != new_note_path:
-            git.commit_move(old_note_path, new_note_path, summary.title)
-        else:
-            git.commit_update(summary.id, summary.title, path=new_note_path)
-
-    if matches:
-        await indexer.index_all(retry_timeout=settings.interactive_retry_timeout)
-    return {"updated_count": len(matches)}
+    return await update_metadata(store, matches, deps, category=moved)

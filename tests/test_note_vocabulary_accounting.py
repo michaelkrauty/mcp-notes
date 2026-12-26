@@ -20,13 +20,14 @@ from vector_core import EmbeddingClient, QdrantStorage, generate_point_id
 from vector_core.embeddings.global_vocab import GlobalVocabulary
 from vector_core.embeddings.tokenization import DEFAULT_STOP_TOKENS
 from vector_core.errors import CircuitBreakerOpenError, EmbeddingUnavailableError
+from vector_core.settings import clear_service_settings_cache
 from vector_core.settings import settings as vector_settings
 from vector_core.storage.embedding_fragments import is_derived_fragment
 from vector_core.storage.embedding_sources import stored_embedding_text
 
 from mcp_notes.indexing import indexer as indexer_module
 from mcp_notes.indexing.chunker import chunk_note, generate_note_summary
-from mcp_notes.indexing.indexer import NOTES_CODEBASE_ID, NoteIndexer
+from mcp_notes.indexing.indexer import NoteIndexer, notes_codebase_id
 from mcp_notes.indexing.migration import ensure_notes_collection
 from mcp_notes.search.engine import NoteSearchEngine
 from mcp_notes.services.note_service import NoteService
@@ -78,7 +79,7 @@ async def notes_vocab(tmp_path, monkeypatch):
 def contribution(vocab):
     """The notes document count and every non-zero document frequency."""
     doc_freq = {token: freq for token, freq in vocab._get_doc_freq().items() if freq}
-    return vocab.get_codebase_doc_count(NOTES_CODEBASE_ID), doc_freq
+    return vocab.total_docs, doc_freq
 
 
 def registration(token_sets):
@@ -119,6 +120,230 @@ def point_count(indexer, note_id):
     return 1 + len(chunk_note(parsed, indexer.embedder))
 
 
+def second_root(first, tmp_path, *, shared, monkeypatch):
+    if shared:
+        monkeypatch.setenv("VECTOR_COLLECTION_NAME", "shared-notes")
+        clear_service_settings_cache()
+    return NoteIndexer(
+        NoteStore(tmp_path / "second"), first.storage, first.embedder, first.global_vocab
+    )
+
+
+def assert_roots(vocab, *roots):
+    """Each root owns exactly its documents, including terms that occur in both."""
+    documents = []
+    for root in roots:
+        own = source_token_sets(root)
+        assert vocab.get_codebase_doc_count(root.codebase_id) == len(own)
+        documents.extend(own)
+    assert "notes" not in vocab.get_codebase_ids()
+    assert contribution(vocab) == registration(documents)
+
+
+async def test_default_collection_follows_the_same_directory_as_its_owner(notes_vocab, tmp_path):
+    first, vocab = notes_vocab
+    note = first.note_store.create("Subject", "termone")
+    await first.index_note(note.id)
+    alias = tmp_path / "alias"
+    alias.symlink_to(first.note_store.base_dir, target_is_directory=True)
+    through_alias = NoteIndexer(NoteStore(alias), first.storage, first.embedder, vocab)
+    through_alias.note_store.update(note.id, content="termtwo")
+    await through_alias.index_note(note.id)
+
+    assert_roots(vocab, first)
+    assert through_alias.logical_collection_name == first.logical_collection_name
+    engine = NoteSearchEngine(through_alias.note_store, first.storage, first.embedder, vocab)
+    assert engine.collection_name == first.logical_collection_name
+    assert all("termtwo" in stored_embedding_text(p) for p in await stored_payloads(first))
+
+
+async def test_normal_reindex_recovers_from_an_old_symlink_collection(notes_vocab, tmp_path):
+    current, vocab = notes_vocab
+    note = current.note_store.create("Subject", "termone")
+    alias = tmp_path / "alias"
+    alias.symlink_to(current.note_store.base_dir, target_is_directory=True)
+    old = NoteIndexer(NoteStore(alias), current.storage, current.embedder, vocab)
+    old._collection_name = indexer_module.generate_collection_name(
+        str(alias), prefix=settings.collection_prefix
+    )
+    await old.index_note(note.id)
+    before = await stored_payloads(old)
+
+    current.note_store.update(note.id, content="termtwo")
+    assert (await current.index_all()).index_healthy
+    assert_roots(vocab, current)
+    assert await stored_payloads(old) == before
+
+
+@pytest.mark.parametrize("shared", [False, True])
+async def test_independent_roots_survive_rebuild_edit_and_delete(
+    notes_vocab, tmp_path, monkeypatch, shared
+):
+    first, vocab = notes_vocab
+    second = second_root(first, tmp_path, shared=shared, monkeypatch=monkeypatch)
+    assert (first.logical_collection_name == second.logical_collection_name) is shared
+    assert first.codebase_id != second.codebase_id
+    assert first.codebase_id == f"notes:{first.notes_root}"
+    subject = first.note_store.create("Subject", paragraphs("first", 4))
+    neighbour = second.note_store.create("Neighbour", paragraphs("second", 3))
+    alias = tmp_path / "alias"
+    alias.symlink_to(first.note_store.base_dir, target_is_directory=True)
+    assert notes_codebase_id(alias) == first.codebase_id
+
+    await first.index_all()
+    await second.index_all()
+    assert_roots(vocab, first, second)
+    for root in (second, first):
+        for force in (False, True):
+            assert (await root.index_all(force=force)).index_healthy
+            assert_roots(vocab, first, second)
+
+    # An ordinary edit must not rescan the rest of either corpus.
+    recover = AsyncMock(wraps=first._register_stored_vocabulary)
+    monkeypatch.setattr(first, "_register_stored_vocabulary", recover)
+    first.note_store.update(subject.id, content="Shorter replacement")
+    await first.index_note(subject.id)
+    recover.assert_not_awaited()
+    assert_roots(vocab, first, second)
+    second.note_store.delete(neighbour.id)
+    await second.delete_note_index(neighbour.id)
+    assert_roots(vocab, first, second)
+    first.note_store.delete(subject.id)
+    assert (await first.index_all(force=True)).index_healthy
+    assert_roots(vocab, first, second)
+
+
+@pytest.mark.parametrize("shared", [False, True])
+async def test_first_delta_recovers_siblings_even_after_legacy_registration_is_gone(
+    notes_vocab, tmp_path, monkeypatch, shared
+):
+    first, vocab = notes_vocab
+    second = second_root(first, tmp_path, shared=shared, monkeypatch=monkeypatch)
+    edit = first.note_store.create("Edit", paragraphs("edit", 4))
+    first.note_store.create("Keeper", paragraphs("steady", 2))
+    gone = second.note_store.create("Gone", paragraphs("gone", 3))
+    second.note_store.create("Neighbour", paragraphs("other", 2))
+    for root in (first, second):
+        await root.index_all()
+        vocab.unregister_codebase(root.codebase_id)
+    # Only the last root's registration remains, with some historical drift.
+    vocab.register_codebase("notes", [*source_token_sets(second), {"stale"}])
+    monkeypatch.setattr(vector_settings, "scroll_max_results", 1)
+    first.note_store.update(edit.id, content=paragraphs("new", 2))
+    await first.index_note(edit.id)
+    assert_roots(vocab, first)
+    second.note_store.delete(gone.id)
+    await second.delete_note_index(gone.id)
+    assert_roots(vocab, first, second)
+
+
+async def test_legacy_cutover_can_retry_either_write_without_touching_other_owners(
+    notes_vocab, monkeypatch, caplog
+):
+    indexer, vocab = notes_vocab
+    note = indexer.note_store.create("Subject", "sharedterm newterm")
+    other = [{"sharedterm", "unrelated"}]
+    vocab.register_codebase("other", other)
+    vocab.register_codebase("notes", [{"stale"}])
+    before = contribution(vocab)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(vocab, "register_codebase", Mock(side_effect=sqlite3.OperationalError()))
+        with pytest.raises(sqlite3.OperationalError):
+            await indexer.index_all()
+    assert contribution(vocab) == before
+    assert set(vocab.get_codebase_ids()) == {"other", "notes"}
+
+    with monkeypatch.context() as patch:
+        patch.setattr(vocab, "unregister_codebase", Mock(side_effect=sqlite3.OperationalError()))
+        await indexer.index_all()
+    assert "Could not retire the legacy notes vocabulary" in caplog.text
+    await indexer.index_note(note.id)
+    assert set(vocab.get_codebase_ids()) == {"other", indexer.codebase_id}
+    assert contribution(vocab) == registration(other + source_token_sets(indexer))
+
+
+async def test_recover_only_owned_notes_in_a_shared_generation(notes_vocab, tmp_path, monkeypatch):
+    first, vocab = notes_vocab
+    second = second_root(first, tmp_path, shared=True, monkeypatch=monkeypatch)
+    first.note_store.create("First", paragraphs("first", 2))
+    known = second.note_store.create("Second", paragraphs("second", 3))
+    unknown = second.note_store.create("Unknown", paragraphs("ambiguous", 2))
+    for root in (first, second):
+        await root.index_all()
+        vocab.unregister_codebase(root.codebase_id)
+    # Two unmarked groups, but only one still has a file under either root.
+    client = await first.storage.get_client()
+    collection = (await ensure_notes_collection(first)).physical_name
+    await client.delete_payload(
+        collection,
+        keys=["notes_root"],
+        points=Filter(
+            must=[FieldCondition(key="notes_root", match=MatchValue(value=second.notes_root))]
+        ),
+        wait=True,
+    )
+    second.note_store.delete(unknown.id)
+    vocab.register_codebase("notes", [{"obsolete"}])
+    changed = isolated_embedder(256, namespace="two-roots")
+    try:
+        left = NoteIndexer(first.note_store, first.storage, changed, vocab)
+        right = NoteIndexer(second.note_store, second.storage, changed, vocab)
+        # The same publishing client returns the same migrated binding to both.
+        await left.get_status()
+        assert_roots(vocab, left)
+        await right.get_status()
+        assert_roots(vocab, left, right)
+        points = await stored_payloads(right)
+        assert {p.get("notes_root") for p in points if p["note_id"] == str(known.id)} == {
+            right.notes_root
+        }
+        assert {p.get("notes_root") for p in points if p["note_id"] == str(unknown.id)} == {None}
+        await right.index_note(known.id)
+        with pytest.raises(ValueError, match="ownership"):
+            await right.delete_note_index(unknown.id)
+        assert any(p["note_id"] == str(unknown.id) for p in await stored_payloads(right))
+        assert_roots(vocab, left, right)
+    finally:
+        await changed.close()
+
+
+async def test_foreign_uuid_collision_cannot_replace_or_retire_points(
+    notes_vocab, tmp_path, monkeypatch
+):
+    first, vocab = notes_vocab
+    second = second_root(first, tmp_path, shared=True, monkeypatch=monkeypatch)
+    note = first.note_store.create("Original", paragraphs("first", 3))
+    await first.index_all()
+    before = await stored_payloads(first)
+    second.note_store.ensure_directories()
+    path = first.note_store.get_note_path(note.id)
+    (second.note_store.notes_dir / path.name).write_text(path.read_text())
+    second.note_store.uuid_index.rebuild()
+    second.note_store.update(note.id, content="A different version of the same UUID")
+    for force in (False, True):
+        with pytest.raises(ValueError, match="another notes directory"):
+            await second.index_all(force=force)
+    with pytest.raises(ValueError, match="ownership"):
+        await second.index_note(note.id)
+    with pytest.raises(ValueError, match="ownership"):
+        await second.delete_note_index(note.id)
+    assert await stored_payloads(first) == before
+    assert_roots(vocab, first)
+
+    # The foreign file must not replace the owner's retained text during a migration either.
+    changed = isolated_embedder(256, namespace="collision")
+    try:
+        replacement = NoteIndexer(second.note_store, second.storage, changed, vocab)
+        await replacement.get_status()
+        points = [p for p in await stored_payloads(replacement) if not is_derived_fragment(p)]
+        assert {p["notes_root"] for p in points} == {first.notes_root}
+        assert sorted(map(stored_embedding_text, points)) == sorted(point_texts(first, note.id))
+        assert_roots(vocab, first)
+    finally:
+        await changed.close()
+
+
 def fail_first_vocabulary_write(monkeypatch, vocab):
     """Fail only the first delta; later calls reach the real database."""
     real = vocab.update_codebase_incremental
@@ -148,7 +373,7 @@ async def test_repeated_edits_keep_one_document_per_point(notes_vocab):
         store.update(note.id, content=paragraphs(version, count))
         await indexer.index_note(note.id)
         expected_documents = point_count(indexer, neighbour.id) + point_count(indexer, note.id)
-        assert vocab.get_codebase_doc_count(NOTES_CODEBASE_ID) == expected_documents
+        assert vocab.get_codebase_doc_count(indexer.codebase_id) == expected_documents
         assert contribution(vocab) == registration(source_token_sets(indexer))
         # The vocabulary index is append-only: a retired term keeps its row at zero.
         assert vocab._get_doc_freq().get(previous, 0) == 0
@@ -198,13 +423,13 @@ async def test_shrinking_note_retires_dropped_chunk_documents(notes_vocab):
     await indexer.index_note(note.id)
     many = point_count(indexer, note.id)
     assert many > 5
-    assert vocab.get_codebase_doc_count(NOTES_CODEBASE_ID) == many
+    assert vocab.get_codebase_doc_count(indexer.codebase_id) == many
     assert vocab._get_doc_freq()["tailonlyterm"] == 1
 
     indexer.note_store.update(note.id, content="Short replacement")
     await indexer.index_note(note.id)
     assert point_count(indexer, note.id) == 2
-    assert vocab.get_codebase_doc_count(NOTES_CODEBASE_ID) == 2
+    assert vocab.get_codebase_doc_count(indexer.codebase_id) == 2
     assert vocab._get_doc_freq().get("tailonlyterm", 0) == 0
     assert vocab._get_doc_freq().get("longalpha", 0) == 0
     assert contribution(vocab) == registration(source_token_sets(indexer))
@@ -222,7 +447,7 @@ async def test_fragment_children_are_not_vocabulary_documents(notes_vocab):
         indexer.note_store.update(note.id, content=paragraphs(version, 4))
         await indexer.index_note(note.id)
         assert any(is_derived_fragment(p) for p in await stored_payloads(indexer))
-        assert vocab.get_codebase_doc_count(NOTES_CODEBASE_ID) == point_count(indexer, note.id)
+        assert vocab.get_codebase_doc_count(indexer.codebase_id) == point_count(indexer, note.id)
         assert contribution(vocab) == registration(source_token_sets(indexer))
 
 
@@ -243,7 +468,7 @@ async def test_textless_legacy_point_still_counts_as_a_document(notes_vocab):
 
     indexer.note_store.update(note.id, content=paragraphs("second", 2))
     await indexer.index_note(note.id)
-    assert vocab.get_codebase_doc_count(NOTES_CODEBASE_ID) == point_count(indexer, note.id)
+    assert vocab.get_codebase_doc_count(indexer.codebase_id) == point_count(indexer, note.id)
 
 
 async def test_delete_retires_the_notes_documents(notes_vocab):
@@ -257,7 +482,7 @@ async def test_delete_retires_the_notes_documents(notes_vocab):
     indexer.note_store.delete(gone.id)
     await indexer.delete_note_index(gone.id)
 
-    assert vocab.get_codebase_doc_count(NOTES_CODEBASE_ID) == point_count(indexer, keep.id)
+    assert vocab.get_codebase_doc_count(indexer.codebase_id) == point_count(indexer, keep.id)
     assert contribution(vocab) == registration(source_token_sets(indexer))
     assert vocab._get_doc_freq().get("gonealpha", 0) == 0
     assert vocab._get_doc_freq()["keptalpha"] == kept[1]["keptalpha"]
@@ -465,7 +690,7 @@ async def test_index_all_registers_failed_new_note_as_stored(
     stored = await stored_token_sets(indexer)
     assert contribution(vocab) == registration(stored)
     if stage == "nothing":
-        assert vocab.get_codebase_doc_count(NOTES_CODEBASE_ID) == point_count(indexer, good.id)
+        assert vocab.get_codebase_doc_count(indexer.codebase_id) == point_count(indexer, good.id)
 
     monkeypatch.setattr(indexer_module, "upsert_fragment_group", original)
     await indexer.index_note(bad.id)
@@ -512,7 +737,7 @@ async def test_index_all_unreadable_note_without_points_is_assumed_to_store_noth
     await indexer.index_all(force=force)
 
     assert "assuming it stored nothing" in caplog.text
-    assert vocab.get_codebase_doc_count(NOTES_CODEBASE_ID) == point_count(indexer, good.id)
+    assert vocab.get_codebase_doc_count(indexer.codebase_id) == point_count(indexer, good.id)
     assert vocab._get_doc_freq().get("badalpha", 0) == 0
 
 
@@ -646,7 +871,7 @@ async def test_index_note_after_migration_registers_the_published_generation(mig
     async with replacement.collection_operation() as generation:
         assert generation.migrated
     stored = await owned_stored_token_sets(replacement, note)
-    assert vocab.get_codebase_doc_count(NOTES_CODEBASE_ID) == len(stored)
+    assert vocab.get_codebase_doc_count(replacement.codebase_id) == len(stored)
     assert len(stored) == point_count(replacement, note.id)
     assert vocab._get_doc_freq()["migratedterm"] == 1
     assert vocab._get_doc_freq().get("foreignterm", 0) == 0
@@ -828,7 +1053,7 @@ async def test_index_all_restores_keywords_of_a_deleted_vocabulary(
     written.clear()
     await indexer.index_all()
     assert written == set()
-    assert vocab.get_codebase_doc_count(NOTES_CODEBASE_ID) == len(source_token_sets(indexer))
+    assert vocab.get_codebase_doc_count(indexer.codebase_id) == len(source_token_sets(indexer))
     engine = NoteSearchEngine(indexer.note_store, indexer.storage, indexer.embedder, vocab)
     indexer.embedder.embed_single_cached = AsyncMock(
         side_effect=CircuitBreakerOpenError("http://isolated.invalid", 1)

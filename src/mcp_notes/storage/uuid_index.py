@@ -4,11 +4,15 @@ import json
 import logging
 import os
 import threading
-from collections.abc import Iterable, Mapping
+from collections import defaultdict
+from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import NamedTuple
 from uuid import UUID
 
-from mcp_notes.storage.fileops import atomic_write, file_lock
+from mcp_notes.storage.fileops import NoteTooLargeError, atomic_write, file_lock
+from mcp_notes.storage.parser import read_parsed_note
 from mcp_notes.storage.slugify import extract_uuid_from_filename
 
 logger = logging.getLogger(__name__)
@@ -19,24 +23,43 @@ INDEX_FILENAME = "uuid_paths.json"
 # Identity of one version of the index file: (device, inode, mtime_ns, ctime_ns, size)
 _Signature = tuple[int, int, int, int, int]
 
-# One change to the map: (UUID string, relative path), or (UUID string, None) to remove
-_Change = tuple[str, str | None]
+
+class _Change(NamedTuple):
+    key: str
+    path: str | None  # None removes the mapping.
+    deleted_path: str | None = None
 
 
 def _signature(st: os.stat_result) -> _Signature:
     return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
 
 
-def _apply_changes(mapping: dict[str, str], changes: Iterable[_Change]) -> bool:
+@dataclass
+class _Index:
+    paths: dict[str, str] = field(default_factory=dict)
+    # For a conflict or a deletion, remember the only path allowed to reclaim
+    # the ID. None means competing imports with no established original.
+    reserved: dict[str, str | None] = field(default_factory=dict)
+
+    def copy(self) -> "_Index":
+        return _Index(self.paths.copy(), self.reserved.copy())
+
+
+def _apply_changes(mapping: _Index, changes: Iterable[_Change]) -> bool:
     """Apply changes to mapping in order; return whether anything differed."""
     changed = False
-    for uuid_str, rel_path in changes:
+    for uuid_str, rel_path, deleted_path in changes:
         if rel_path is None:
-            if uuid_str in mapping:
-                del mapping[uuid_str]
+            previous = mapping.paths.pop(uuid_str, None)
+            if previous is not None or deleted_path is not None:
+                # Deletion need not scan the entire tree for unknown copies.
+                # The next scan drops the reservation if no claimant remains.
+                mapping.reserved[uuid_str] = deleted_path or previous
                 changed = True
-        elif mapping.get(uuid_str) != rel_path:
-            mapping[uuid_str] = rel_path
+        elif mapping.paths.get(uuid_str) != rel_path:
+            mapping.paths[uuid_str] = rel_path
+            if uuid_str in mapping.reserved:
+                mapping.reserved[uuid_str] = rel_path
             changed = True
     return changed
 
@@ -79,7 +102,7 @@ class UUIDIndex:
         # In-memory cache: UUID string -> relative path string. Replaced
         # wholesale, never mutated in place, so lock-free readers always see a
         # complete map.
-        self._index: dict[str, str] = {}
+        self._index = _Index()
         # Changes applied in memory whose write failed; replayed by the next
         # transaction or save()
         self._pending: list[_Change] = []
@@ -93,7 +116,7 @@ class UUIDIndex:
         # Cross-process exclusion is the file lock taken by each transaction.
         self._lock = threading.RLock()
 
-    def _read_file(self) -> tuple[dict[str, str], _Signature] | None:
+    def _read_file(self) -> tuple[_Index, _Signature] | None:
         """
         Read the index file and the signature of the version read.
 
@@ -111,17 +134,29 @@ class UUIDIndex:
         except (OSError, ValueError) as e:
             logger.warning(f"Failed to load UUID index: {e}")
             return None
-        mapping = data.get("uuid_paths", {}) if isinstance(data, dict) else None
-        if not isinstance(mapping, dict):
+        paths = data.get("uuid_paths", {}) if isinstance(data, dict) else None
+        reserved = data.get("reserved", {}) if isinstance(data, dict) else None
+        if not isinstance(paths, dict) or not isinstance(reserved, dict):
             logger.warning(f"Failed to load UUID index: unexpected structure in {self.index_path}")
             return None
-        return mapping, signature
+        if any(
+            not isinstance(path, str)
+            or not path.endswith(".md")
+            or "\x00" in path
+            or Path(path).is_absolute()
+            or ".." in Path(path).parts
+            for path in paths.values()
+        ) or any(path is not None and not isinstance(path, str) for path in reserved.values()):
+            logger.warning(f"Failed to load UUID index: unexpected structure in {self.index_path}")
+            return None
+        return _Index(paths, reserved), signature
 
-    def _write(self, mapping: dict[str, str]) -> None:
+    def _write(self, mapping: _Index) -> None:
         """Atomically replace the index file with mapping. Caller holds the file lock."""
-        atomic_write(self.index_path, json.dumps({"uuid_paths": mapping}, indent=2), sync_dir=True)
+        data = {"uuid_paths": mapping.paths, "reserved": mapping.reserved}
+        atomic_write(self.index_path, json.dumps(data, indent=2), sync_dir=True)
         self._signature = _signature(os.stat(self.index_path))
-        logger.debug(f"Saved UUID index with {len(mapping)} entries")
+        logger.debug(f"Saved UUID index with {len(mapping.paths)} entries")
 
     def _commit(self, changes: list[_Change]) -> None:
         """
@@ -141,12 +176,12 @@ class UUIDIndex:
             try:
                 with file_lock(self.index_path):
                     if self._rebuild_owed:
-                        mapping, _ = self._scan()
+                        mapping = self._scan()
                         _apply_changes(mapping, changes)
                         self._write(mapping)
                     elif (loaded := self._read_file()) is None:
                         # Rewrite even if nothing changed, to restore a valid file
-                        mapping = dict(self._index)
+                        mapping = self._index.copy()
                         _apply_changes(mapping, changes)
                         self._write(mapping)
                     else:
@@ -157,7 +192,7 @@ class UUIDIndex:
                             self._signature = signature
             except OSError as e:
                 logger.error(f"Failed to save UUID index: {e}")
-                mapping = dict(self._index)
+                mapping = self._index.copy()
                 _apply_changes(mapping, changes)
                 self._pending = changes
             else:
@@ -213,10 +248,10 @@ class UUIDIndex:
                 self._commit([])
                 return
             loaded = self._read_file()
-            mapping, self._signature = loaded if loaded else ({}, None)
+            mapping, self._signature = loaded if loaded else (_Index(), None)
             _apply_changes(mapping, self._pending)
             self._index = mapping
-            logger.debug(f"Loaded UUID index with {len(mapping)} entries")
+            logger.debug(f"Loaded UUID index with {len(mapping.paths)} entries")
 
     def save(self) -> None:
         """
@@ -230,19 +265,16 @@ class UUIDIndex:
             if self._pending or self._rebuild_owed:
                 self._commit([])
 
-    def _scan(self) -> tuple[dict[str, str], int]:
-        """Map every note file under notes_dir by the UUID in its filename."""
-        mapping: dict[str, str] = {}
-        count = 0
+    def _claims(self) -> Iterator[tuple[str, str]]:
+        """Use the filename UUID when available, otherwise the note's frontmatter."""
         if not self.notes_dir.exists():
-            return mapping, count
+            return
 
         notes_dir_resolved = self.notes_dir.resolve()
 
         for md_file in self.notes_dir.rglob("*.md"):
             # Security: Skip symlinks entirely (prevents symlink-based escapes)
-            if md_file.is_symlink():
-                logger.debug(f"Skipping symlink during index rebuild: {md_file}")
+            if md_file.is_symlink() or not md_file.is_file():
                 continue
 
             # Security: Verify path is within notes_dir
@@ -255,11 +287,35 @@ class UUIDIndex:
                 continue
 
             note_id = extract_uuid_from_filename(md_file.name)
-            if note_id:
-                rel_path = md_file.relative_to(self.notes_dir)
-                mapping[str(note_id)] = str(rel_path)
-                count += 1
-        return mapping, count
+            if note_id is None:
+                try:
+                    note_id = read_parsed_note(md_file).id
+                except (ValueError, OSError, NoteTooLargeError) as e:
+                    logger.debug(f"Cannot identify {md_file}: {e}")
+                    continue
+            yield str(note_id), str(md_file.relative_to(self.notes_dir))
+
+    def _scan(self) -> _Index:
+        """Follow external renames, but never promote a copy of a known original."""
+        previous = self._read_file()
+        known = previous[0] if previous else self._index
+        if previous:
+            _apply_changes(known, self._pending)
+        claims: dict[str, list[str]] = defaultdict(list)
+        for key, path in self._claims():
+            claims[key].append(path)
+
+        mapping = _Index()
+        for key, paths in claims.items():
+            reserved = known.reserved.get(key)
+            if len(paths) == 1 and (reserved is None or reserved == paths[0]):
+                mapping.paths[key] = paths[0]
+                continue
+            original = reserved or known.paths.get(key)
+            mapping.reserved[key] = original
+            if original is not None and original in paths:
+                mapping.paths[key] = original
+        return mapping
 
     def rebuild(self) -> int:
         """
@@ -284,7 +340,7 @@ class UUIDIndex:
             try:
                 with file_lock(self.index_path):
                     locked = True
-                    mapping, count = self._scan()
+                    mapping = self._scan()
                     try:
                         self._write(mapping)
                         written = True
@@ -294,10 +350,11 @@ class UUIDIndex:
                 if locked:
                     raise
                 logger.error(f"Failed to lock UUID index for rebuild: {e}")
-                mapping, count = self._scan()
+                mapping = self._scan()
             self._pending = []
             self._rebuild_owed = not written
             self._index = mapping
+            count = len(mapping.paths)
             logger.info(f"Rebuilt UUID index: {count} notes indexed")
             return count
 
@@ -350,6 +407,11 @@ class UUIDIndex:
             return self.notes_dir / rel_path
         return None
 
+    def current_path(self, note_id: UUID) -> Path | None:
+        """Refresh even a cached hit before relying on its identity for a mutation."""
+        self._reload_if_changed()
+        return self.get_path(note_id)
+
     def get_relative_path(self, note_id: UUID) -> str | None:
         """
         Look up relative path by UUID.
@@ -363,9 +425,9 @@ class UUIDIndex:
             Relative path from notes_dir, or None if not found
         """
         key = str(note_id)
-        rel_path = self._index.get(key)
+        rel_path = self._index.paths.get(key)
         if rel_path is None and self._reload_if_changed():
-            rel_path = self._index.get(key)
+            rel_path = self._index.paths.get(key)
         return rel_path
 
     def add(self, note_id: UUID, path: Path) -> None:
@@ -383,13 +445,13 @@ class UUIDIndex:
         changes: list[_Change] = []
         for note_id, path in paths.items():
             try:
-                changes.append((str(note_id), str(path.relative_to(self.notes_dir))))
+                changes.append(_Change(str(note_id), str(path.relative_to(self.notes_dir))))
             except ValueError:
                 logger.error(f"Path {path} is not within notes_dir {self.notes_dir}")
         if changes:
             self._commit(changes)
 
-    def remove(self, note_id: UUID) -> None:
+    def remove(self, note_id: UUID, *, deleted_path: Path | None = None) -> None:
         """
         Remove the mapping for a UUID and persist it (thread- and process-safe).
 
@@ -398,8 +460,10 @@ class UUIDIndex:
 
         Args:
             note_id: Note UUID to remove
+            deleted_path: Original path, even if a concurrent scan already lost it
         """
-        self._commit([(str(note_id), None)])
+        original = str(deleted_path.relative_to(self.notes_dir)) if deleted_path else None
+        self._commit([_Change(str(note_id), None, original)])
 
     def exists(self, note_id: UUID) -> bool:
         """
@@ -414,17 +478,21 @@ class UUIDIndex:
             True if UUID is in index
         """
         key = str(note_id)
-        return key in self._index or (self._reload_if_changed() and key in self._index)
+        return key in self._index.paths or (self._reload_if_changed() and key in self._index.paths)
+
+    def is_reserved(self, note_id: UUID) -> bool:
+        """Whether the last scan or deletion recorded a possible conflicting claimant."""
+        return str(note_id) in self._index.reserved
 
     def count(self) -> int:
         """Return number of indexed notes."""
-        return len(self._index)
+        return len(self._index.paths)
 
     def ensure_loaded(self) -> None:
         """Ensure index is loaded, rebuilding if empty or missing (thread-safe)."""
         with self._lock:
-            if not self._index:
+            if not self._index.paths:
                 self.load()
-                if not self._index and self.notes_dir.exists():
+                if not self._index.paths and self.notes_dir.exists():
                     # Index file missing/empty but notes exist - rebuild
                     self.rebuild()

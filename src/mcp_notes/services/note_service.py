@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
@@ -16,10 +17,15 @@ from mcp_notes.storage.filesystem import Note, NoteNotFoundError
 if TYPE_CHECKING:
     from mcp_notes.facts import SourceIntegrityManager
     from mcp_notes.indexing.indexer import NoteIndexer
+    from mcp_notes.models import NoteSummary
     from mcp_notes.storage.filesystem import NoteStore
     from mcp_notes.storage.git import GitManager
 
 logger = logging.getLogger(__name__)
+
+
+class _VersioningError(Exception):
+    """A required Git checkpoint or deletion commit failed."""
 
 
 @dataclass
@@ -43,6 +49,74 @@ class NoteOperationResult:
         }
 
 
+def _saved(note: Note, commit: str | None) -> NoteOperationResult:
+    if settings.git_enabled and commit is None:
+        return NoteOperationResult(
+            success=False,
+            note=note,
+            error_code="internal_error",
+            error_message=f"Saved note {note.id} but failed to commit it to Git",
+            metadata={"id": str(note.id), "path": str(note.path)},
+        )
+    return NoteOperationResult(success=True, note=note)
+
+
+def _checkpoint(git: GitManager, note_id: UUID, path: Path, title: str) -> None:
+    if settings.git_enabled and git.checkpoint(note_id, title, path) is None:
+        raise _VersioningError(f"Cannot save the current version of note {note_id} to Git")
+
+
+def save_update(
+    store: NoteStore,
+    git: GitManager,
+    note_id: UUID,
+    *,
+    title: str | None = None,
+    content: str | None = None,
+    tags: list[str] | None = None,
+    category: str | None = None,
+    expected: NoteSummary | None = None,
+) -> NoteOperationResult:
+    """Save and version one change. Callers reindex saved files individually or in bulk."""
+    old_path = None
+
+    def checkpoint(path: Path, old_title: str) -> None:
+        nonlocal old_path
+        old_path = path  # Resolved under the note lock, after any external move.
+        _checkpoint(git, note_id, path, old_title)
+
+    try:
+        note = store.update(
+            note_id=note_id,
+            title=title,
+            content=content,
+            tags=tags,
+            category=category,
+            before_update=checkpoint,
+            expected=expected,
+        )
+    except (_VersioningError, OSError) as e:
+        return NoteOperationResult(False, error_code="internal_error", error_message=str(e))
+    except NoteNotFoundError:
+        return NoteOperationResult(
+            success=False,
+            error_code="note_not_found",
+            error_message=f"Note not found: {note_id}",
+        )
+
+    try:
+        new_path = store.get_note_path(note_id)
+        if old_path and new_path and old_path != new_path:
+            commit = git.commit_move(old_path, new_path, note.title)
+        else:
+            commit = git.commit_update(note_id, note.title, path=new_path)
+    except OSError as e:
+        # The Git lock can time out after the store has already published the edit.
+        logger.warning(f"Failed to commit note {note_id}: {e}")
+        commit = None
+    return _saved(note, commit)
+
+
 class NoteService:
     """Orchestrates note operations with proper coordination.
 
@@ -52,8 +126,8 @@ class NoteService:
     - Search index stays synchronized
     - Fact source integrity is maintained
 
-    All operations are atomic at the service level - either all
-    components are updated or the operation fails cleanly.
+    Git failures are reported separately from best-effort indexing and
+    source notifications. A saved file can outlive a failed commit.
     """
 
     def __init__(
@@ -107,14 +181,17 @@ class NoteService:
             category=category,
         )
 
-        # Git commit
-        note_path = self._store.get_note_path(note.id)
-        self._git.commit_create(note.id, note.title, path=note_path)
+        try:
+            note_path = self._store.get_note_path(note.id)
+            commit = self._git.commit_create(note.id, note.title, path=note_path)
+        except OSError as e:
+            logger.warning(f"Failed to commit note {note.id}: {e}")
+            commit = None
 
         # Index for search (non-fatal if fails)
         await self._safe_index(note.id)
 
-        return NoteOperationResult(success=True, note=note)
+        return _saved(note, commit)
 
     async def update(
         self,
@@ -143,41 +220,20 @@ class NoteService:
         Returns:
             NoteOperationResult with updated note or error
         """
-        try:
-            # Track old path for move detection
-            old_path = self._store.get_note_path(note_id)
-
-            # Update in store
-            note = self._store.update(
-                note_id=note_id,
-                title=title,
-                content=content,
-                tags=tags,
-                category=category,
-            )
-
-            # Git commit - detect move vs simple update
-            new_path = self._store.get_note_path(note_id)
-            if old_path and new_path and old_path != new_path:
-                self._git.commit_move(old_path, new_path, note.title)
-            else:
-                self._git.commit_update(note_id, note.title, path=new_path)
-
-            # Re-index for search (non-fatal)
+        result = save_update(
+            self._store,
+            self._git,
+            note_id,
+            title=title,
+            content=content,
+            tags=tags,
+            category=category,
+        )
+        if result.note is not None:
             await self._safe_index(note_id)
-
-            # Mark fact sources as modified (only if content changed)
             if content is not None:
                 self._safe_mark_modified(note_id)
-
-            return NoteOperationResult(success=True, note=note)
-
-        except NoteNotFoundError:
-            return NoteOperationResult(
-                success=False,
-                error_code="note_not_found",
-                error_message=f"Note not found: {note_id}",
-            )
+        return result
 
     async def delete(
         self,
@@ -187,8 +243,8 @@ class NoteService:
 
         Coordinates:
         1. Remove from search index
-        2. Delete from filesystem
-        3. Git commit deletion
+        2. Checkpoint external edits before deleting the file under the note lock
+        3. Commit the deletion or restore the file and repair search
         4. Mark fact sources as deleted
 
         The note remains recoverable from git history.
@@ -203,23 +259,23 @@ class NoteService:
             # Get note info for commit message
             note = self._store.read(note_id)
 
-            # Remove from index first (so search doesn't return deleted note)
-            await self._safe_delete_index(note_id)
+            # The path and contents may have changed during the await. Use
+            # the version under the store's UUID lock, never the earlier hint.
+            def record_deletion(path: Path, title: str) -> None:
+                if settings.git_enabled and self._git.commit_delete(note_id, title, path) is None:
+                    raise _VersioningError(f"Cannot record deletion of note {note_id} in Git")
 
-            # Resolve the path AFTER the index await, which is the only
-            # suspension point in this method. A concurrent rename (e.g. an
-            # update that changes the note's category or title) could git-move
-            # the note while we are parked here; committing the deletion against
-            # the stale pre-await path would fail silently and leave the note's
-            # blob in git history at its new path. Reading it now, just before
-            # the synchronous delete and commit, keeps it consistent.
-            note_path = self._store.get_note_path(note_id)
-
-            # Delete from store
-            self._store.delete(note_id)
-
-            # Git commit
-            self._git.commit_delete(note_id, note.title, path=note_path)
+            try:
+                await self._safe_delete_index(note_id)
+                self._store.delete(
+                    note_id,
+                    before_delete=lambda path, title: _checkpoint(self._git, note_id, path, title),
+                    after_delete=record_deletion,
+                )
+            except BaseException:
+                # Re-read the current file, not the version from before the await.
+                await self._safe_index(note_id)
+                raise
 
             # Mark fact sources as deleted
             self._safe_mark_deleted(note_id)
@@ -229,6 +285,8 @@ class NoteService:
                 metadata={"deleted_id": str(note_id), "title": note.title},
             )
 
+        except (_VersioningError, OSError) as e:
+            return NoteOperationResult(False, error_code="internal_error", error_message=str(e))
         except NoteNotFoundError:
             return NoteOperationResult(
                 success=False,

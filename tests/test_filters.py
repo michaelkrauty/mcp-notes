@@ -21,6 +21,10 @@ class TestParseSearchQuery:
         assert result.after is None
         assert result.before is None
 
+    def test_filter_names_inside_words_are_text(self):
+        text = "etag:value subtitle:plan subcategory:work project-tag:old path/before:today"
+        assert parse_search_query(text) == SearchFilters(query=text)
+
     def test_single_tag(self):
         """Query with single tag filter."""
         result = parse_search_query("meeting notes tag:work")

@@ -1,5 +1,22 @@
 # Changelog
 
+## [3.1.0] - 2026-12-26
+
+This release uses vector-core 2.0.1. Stop older writers and run `notes --dir DIR index` once for each notes directory. There is no need to force a rebuild. Embedding fingerprints are unchanged.
+
+### Changed
+
+- Each notes directory contributes its own keyword statistics. The first successful registration retires the old combined counts, which cannot be divided by directory. Index the other directories to include them again. Shared collections still share search results.
+- A symlink and its target use the same default collection. Indexing populates the collection for the resolved directory without deleting the old one.
+- `notes search --files` limits distinct local files, skipping repeated hits and checking each file's UUID. `search_notes(files=true)` returns the same paths.
+
+### Fixed
+
+- Metadata edits preserve body whitespace, custom frontmatter values and hand-named files. Conflicting IDs, destination collisions and oversized writes fail without replacing the existing note. Rebuilding the UUID index can find notes without a UUID in their filename.
+- Note commits preserve unrelated staged changes and reject conflicting staging of the same note. Git history follows a UUID through moves and rewrites, including hand-named files with readable frontmatter. External edits are saved before destructive operations, and restoring an invalid version cannot overwrite a good note.
+- If a Git commit fails after a save, the error identifies the saved note. Bulk tag and category edits report partial progress. A failed deletion restores the file unless a new one has taken its place and attempts to repair search.
+- Inline and explicit date bounds intersect. Filter-like text inside a URL or an identifier stays searchable. Hybrid search honors the configured rank weights and highlights the strongest passage.
+
 ## [3.0.0] - 2026-12-23
 
 Requires vector-core 2.0.0 and Qdrant 1.16 or later. Existing indexes keep working. Keyword search now also matches names such as `MAX_RETRIES` as a whole, but in older notes only once `notes index --force` has embedded them again.

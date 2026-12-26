@@ -40,15 +40,11 @@ class TestNoteVersioning:
         # Patch settings
         monkeypatch.setenv("NOTES_DIR", str(notes_dir))
 
-        # Reset GlobalVocabulary singleton from vector-core and clear stale data
         from vector_core.embeddings.global_vocab import GlobalVocabulary
 
+        from mcp_notes.indexing.indexer import notes_codebase_id
+
         GlobalVocabulary.reset_instance()
-        vocab = GlobalVocabulary.get_instance()
-        try:
-            vocab.unregister_codebase("notes")
-        except Exception:
-            pass
 
         # Reset global instances
         import mcp_notes.singletons as singletons_module
@@ -95,7 +91,7 @@ class TestNoteVersioning:
         singletons_module._fact_indexer.reset()
         singletons_module._note_service.reset()
 
-        # Reset GlobalVocabulary to clear test data
+        GlobalVocabulary.get_instance().unregister_codebase(notes_codebase_id(notes_dir))
         GlobalVocabulary.reset_instance()
 
         settings.dir = original_notes_dir
@@ -215,15 +211,11 @@ class TestNoteLinks:
         # Patch settings
         monkeypatch.setenv("NOTES_DIR", str(notes_dir))
 
-        # Reset GlobalVocabulary singleton from vector-core and clear stale data
         from vector_core.embeddings.global_vocab import GlobalVocabulary
 
+        from mcp_notes.indexing.indexer import notes_codebase_id
+
         GlobalVocabulary.reset_instance()
-        vocab = GlobalVocabulary.get_instance()
-        try:
-            vocab.unregister_codebase("notes")
-        except Exception:
-            pass
 
         import mcp_notes.singletons as singletons_module
 
@@ -268,7 +260,7 @@ class TestNoteLinks:
         singletons_module._fact_indexer.reset()
         singletons_module._note_service.reset()
 
-        # Reset GlobalVocabulary to clear test data
+        GlobalVocabulary.get_instance().unregister_codebase(notes_codebase_id(notes_dir))
         GlobalVocabulary.reset_instance()
 
         settings.dir = original_notes_dir
@@ -370,15 +362,11 @@ class TestOrphanNotes:
 
         monkeypatch.setenv("NOTES_DIR", str(notes_dir))
 
-        # Reset GlobalVocabulary singleton from vector-core and clear stale data
         from vector_core.embeddings.global_vocab import GlobalVocabulary
 
+        from mcp_notes.indexing.indexer import notes_codebase_id
+
         GlobalVocabulary.reset_instance()
-        vocab = GlobalVocabulary.get_instance()
-        try:
-            vocab.unregister_codebase("notes")
-        except Exception:
-            pass
 
         import mcp_notes.singletons as singletons_module
 
@@ -423,7 +411,7 @@ class TestOrphanNotes:
         singletons_module._fact_indexer.reset()
         singletons_module._note_service.reset()
 
-        # Reset GlobalVocabulary to clear test data
+        GlobalVocabulary.get_instance().unregister_codebase(notes_codebase_id(notes_dir))
         GlobalVocabulary.reset_instance()
 
         settings.dir = original_notes_dir

@@ -12,9 +12,10 @@ from vector_core.errors import ErrorCode, error_response
 
 from mcp_notes.constants import normalize_tag
 from mcp_notes.constants import validate_tag as _validate_tag
+from mcp_notes.models import NoteSummary
 from mcp_notes.ops._deps import DEFAULT_DEPS, Deps
 from mcp_notes.ops._mutation import collection_mutation, prepare_collection_mutation, preview
-from mcp_notes.settings import settings
+from mcp_notes.ops.notes import update_metadata
 
 
 async def list_tags(*, deps: Deps = DEFAULT_DEPS) -> dict:
@@ -50,14 +51,8 @@ async def merge_tags(
     if dry_run:
         return preview(matches)
 
-    git = deps.get_git()
-    indexer = await deps.get_indexer()
-    for note in matches:
+    def merged(note: NoteSummary) -> list[str]:
         # Replace in place, retaining the first occurrence when tags collide.
-        tags = list(dict.fromkeys(target if tag in sources else tag for tag in note.tags))
-        store.update(note_id=note.id, tags=tags)
-        git.commit_update(note.id, note.title, path=store.get_note_path(note.id))
+        return list(dict.fromkeys(target if tag in sources else tag for tag in note.tags))
 
-    if matches:
-        await indexer.index_all(retry_timeout=settings.interactive_retry_timeout)
-    return {"updated_count": len(matches)}
+    return await update_metadata(store, matches, deps, tags=merged)

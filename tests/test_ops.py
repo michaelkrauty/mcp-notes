@@ -281,6 +281,52 @@ async def test_search_hits_are_flat_and_name_the_current_file(note_store):
     }
 
 
+@pytest.mark.parametrize("query", ["tag:red", "body tag:red", None])
+async def test_foreign_hits_never_name_a_local_note_with_the_same_id(
+    query, tmp_notes_dir, offline_collection, tmp_path, monkeypatch
+):
+    from mcp_notes.indexing.indexer import NoteIndexer
+    from mcp_notes.singletons import get_indexer, get_store
+
+    monkeypatch.setenv("VECTOR_COLLECTION_NAME", "shared-notes")
+    clear_service_settings_cache()
+    local = get_store()
+    source = local.create("Source", "body")
+    await (await get_indexer()).index_note(source.id)
+    other = NoteStore(tmp_path / "other")
+    red = other.create("Red", "body", tags=["red"])
+    foreign = NoteIndexer(other)
+    await foreign.index_note(red.id)
+    try:
+        local.create("Blue", "body", tags=["blue"], note_id=red.id)
+
+        args = {"query": query} if query else {"similar_to": str(source.id)}
+        hits = (await search.search_notes(**args))["results"]
+        assert hits and all(hit["title"] == "Red" for hit in hits)
+        assert all(hit["path"] is None and "notes_root" not in hit for hit in hits)
+        assert (await search.search_notes(**args, files=True))["results"] == []
+        assert (await search.search_notes("title:source", files=True))["results"] == [
+            str(source.path)
+        ]
+    finally:
+        foreign.global_vocab.unregister_codebase(foreign.codebase_id)
+
+
+@pytest.mark.parametrize("hand_named", [False, True])
+async def test_replaced_file_is_not_a_search_match(note_store, hand_named, monkeypatch):
+    original = note_store.create("Original", "body")
+    path = original.path
+    if hand_named:
+        path = path.rename(path.with_name("plain.md"))
+        note_store.uuid_index.rebuild()
+    path.write_text(original.content.replace(str(original.id), str(uuid4())))
+    monkeypatch.setattr(note_store.uuid_index, "rebuild", Mock(side_effect=AssertionError))
+    _, deps = engine_deps([hit(original.id)], get_store=lambda: note_store)
+    result = await search.search_notes("body", deps=deps)
+    assert result["results"][0]["path"] is None
+    assert (await search.search_notes("body", files=True, deps=deps))["results"] == []
+
+
 @pytest.mark.parametrize("arguments", [{"query": "text"}, {"similar_to": str(uuid4())}])
 async def test_search_reports_that_more_was_found(note_store, monkeypatch, arguments):
     monkeypatch.setattr(settings, "search_limit_default", 2)
@@ -303,6 +349,39 @@ async def test_nothing_similar_differs_from_an_unknown_note(note_store):
     assert result == {"results": [], "truncated": False, "notes": []}
     result = await search.search_notes(similar_to=str(uuid4()), deps=deps)
     assert result["error_code"] == "note_not_found"
+
+
+@pytest.mark.parametrize("similar", [False, True])
+@pytest.mark.parametrize(("limit", "truncated"), [(1, True), (2, False)])
+async def test_file_search_limits_distinct_paths(
+    note_store, similar, limit, truncated, monkeypatch
+):
+    source, one, two = [note_store.create(title, "body") for title in ("Source", "One", "Two")]
+    # A stale or shared index can rank many notes without a local file first.
+    hits = [hit(uuid4()) for _ in range(8)] + [hit(one.id), hit(one.id, "chunk"), hit(two.id)]
+    engine, deps = engine_deps([], get_store=lambda: note_store)
+    find = engine.find_similar if similar else engine.search
+    locate = Mock(wraps=note_store.locate)
+    monkeypatch.setattr(note_store, "locate", locate)
+    monkeypatch.setattr(note_store.uuid_index, "rebuild", Mock(side_effect=AssertionError))
+
+    def ranked(*args, limit, **kwargs):
+        results = SearchResults(hits[:limit])
+        results.degraded = not similar
+        return results
+
+    find.side_effect = ranked
+    monkeypatch.setattr(search_tools, "get_search", deps.get_search)
+    monkeypatch.setattr(search_tools, "get_store", deps.get_store)
+    query = {"similar_to": str(source.id)} if similar else {"query": "body"}
+    assert await search_tools.search_notes(**query, files=True, limit=limit) == {
+        "results": [str(one.path), str(two.path)][:limit],
+        "truncated": truncated,
+        "notes": [] if similar else [search.KEYWORDS_ONLY],
+    }
+    assert locate.call_count == len({h.note.id for h in hits})
+    if not similar:
+        assert all(call.kwargs["mode"] == "note" for call in find.await_args_list)
 
 
 @pytest.mark.parametrize("results", [[], [hit(uuid4())]])
@@ -340,6 +419,17 @@ async def test_search_passes_valid_dates_on(note_store, after, before, expected)
     await search.search_notes(after=after, before=before, deps=deps)
     expected = [datetime.fromisoformat(d) if isinstance(d, str) else d for d in expected]
     assert [engine.search.await_args.kwargs[name] for name in ("after", "before")] == expected
+
+
+async def test_arguments_cannot_widen_inline_date_filters(note_store):
+    engine, deps = engine_deps([], get_store=lambda: note_store)
+    query = "after:2024-04-01 before:2024-05-01"
+    await search.search_notes(query, after="2024-01-01", before="2025-01-01", deps=deps)
+    assert engine.search.await_args.kwargs["after"] == datetime(2024, 4, 1, tzinfo=UTC)
+    assert engine.search.await_args.kwargs["before"] == datetime(2024, 5, 1, tzinfo=UTC)
+    result = await search.search_notes(query, after="2024-05-01", before="2025-01-01", deps=deps)
+    assert result["error_code"] == "invalid_input"
+    engine.search.assert_awaited_once()
 
 
 @pytest.mark.parametrize(
