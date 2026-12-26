@@ -3,6 +3,7 @@
 import logging
 import os
 import threading
+import time
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from itertools import islice
@@ -13,8 +14,9 @@ from tempfile import TemporaryDirectory
 from typing import TypeGuard
 from uuid import UUID
 
-from git import GitCommandError, IndexFile, InvalidGitRepositoryError, Repo
+from git import Actor, GitCommandError, IndexFile, InvalidGitRepositoryError, Repo
 from git.exc import BadName, CommandError
+from git.index.fun import run_commit_hook
 from git.objects import Blob, Commit
 
 from mcp_notes.models import NoteVersion
@@ -36,6 +38,14 @@ logger = logging.getLogger(__name__)
 # .gitignore written for a new repository and the per-checkout exclude added to
 # an adopted one must agree on it.
 LOCKS_EXCLUDE = ".locks/"
+
+# How long to wait, in seconds, for native git commands using the same repository.
+INDEX_LOCK_TIMEOUT = 2.0
+HEAD_RETRY_DELAYS = (0.1, 0.2, 0.4, 0.8)
+
+
+class _HeadBusyError(OSError):
+    """HEAD moved or was locked, so the commit must be rebuilt on the new one."""
 
 
 def _exclude_patterns(content: bytes) -> list[bytes]:
@@ -182,31 +192,96 @@ __pycache__/
             return repo
 
     @staticmethod
-    def _publish(repo: Repo, draft: IndexFile, head: Commit | None, message: str) -> str:
-        """Prepare both the commit and the working index before advancing HEAD."""
-        with TemporaryDirectory(dir=repo.git_dir) as tmp:
-            # Hooks should see the proposed tree, never the user's staged changes.
-            draft.write(Path(tmp) / "index", ignore_extension_data=True)
-            commit = draft.commit(message, parent_commits=[head] if head else [], head=False)
+    def _env(index: Path) -> dict[str, str]:
+        """Work on this index, and undo GitPython's C locale for hooks and filters."""
+        locale = {name: os.environ.get(name, "") for name in ("LANGUAGE", "LC_ALL")}
+        return {**locale, "GIT_INDEX_FILE": str(index)}
 
-        old = head.hexsha if head else Commit.NULL_HEX_SHA
-        base = old if head else repo.git.hash_object("-t", "tree", os.devnull)
-        index = Path(repo.index.path)
+    @staticmethod
+    def _run_hook(repo: Repo, index: Path, name: str, *args: str) -> None:
+        """Run a hook as git does, honouring core.hooksPath and linked worktrees."""
+        if repo.git.version_info >= (2, 36):
+            env = {**GitManager._env(index), "GIT_EDITOR": ":"}
+            repo.git.hook("run", "--ignore-missing", name, "--", *args, env=env)
+        else:
+            run_commit_hook(name, IndexFile(repo, index), *args)
+
+    @staticmethod
+    def _write_commit(repo: Repo, index: Path, head: Commit | None, message: str) -> str:
+        """Write a commit of a private index, which the pre-commit hook may change."""
+        GitManager._run_hook(repo, index, "pre-commit")
+        # Not .git/COMMIT_EDITMSG: the user may have that open in an editor.
+        message_file = index.with_name("COMMIT_EDITMSG")
+        message_file.write_text(message + "\n", encoding="utf-8")
+        GitManager._run_hook(repo, index, "prepare-commit-msg", str(message_file), "message")
+        GitManager._run_hook(repo, index, "commit-msg", str(message_file))
+        final_message = message_file.read_bytes().strip()
+        if not final_message:
+            raise ValueError("A hook left the commit message empty")
+        message_file.write_bytes(final_message)
+
+        # Unlike git, GitPython has a fallback where no identity is configured.
+        with repo.config_reader() as config:
+            author, committer = Actor.author(config), Actor.committer(config)
+        env = {
+            **GitManager._env(index),
+            "GIT_AUTHOR_NAME": author.name or "",
+            "GIT_AUTHOR_EMAIL": author.email or "",
+            "GIT_COMMITTER_NAME": committer.name or "",
+            "GIT_COMMITTER_EMAIL": committer.email or "",
+        }
+        tree = repo.git.write_tree(env=env)
+        parents = ["-p", head.hexsha] if head else []
+        return str(repo.git.commit_tree(tree, *parents, "-F", str(message_file), env=env))
+
+    @staticmethod
+    def _head(repo: Repo) -> Commit | None:
+        return repo.head.commit if repo.head.is_valid() else None
+
+    @staticmethod
+    def _lock_index(index: Path) -> Path:
+        """Take Git's own index lock, waiting briefly for a native command to finish."""
         lock = index.with_name(index.name + ".lock")
-        lock.touch(exist_ok=False)
+        deadline = time.monotonic() + INDEX_LOCK_TIMEOUT
+        while True:
+            try:
+                lock.touch(exist_ok=False)
+                return lock
+            except FileExistsError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
+
+    @staticmethod
+    def _publish(
+        repo: Repo, head: Commit | None, sha: str, message: str, lock: Path | None
+    ) -> None:
+        """Prepare the working index before advancing HEAD, then install it.
+
+        Takes over the index lock, if already held, and always releases it.
+        """
+        old = head.hexsha if head else Commit.NULL_HEX_SHA
+        index = Path(repo.index.path)
+        lock = lock or GitManager._lock_index(index)
         try:
+            base = old if head else repo.git.hash_object("-t", "tree", os.devnull)
+            if GitManager._head(repo) != head:
+                raise _HeadBusyError("HEAD moved while the commit was being prepared")
             # Snapshot only under Git's index lock. A native two-tree merge
             # preserves unrelated staging, rejects conflicts and updates TREE.
             if index.exists():
                 copyfile(index, lock)
             else:
                 repo.index.write(lock)
-            repo.git.read_tree("-i", "-m", base, commit.hexsha, env={"GIT_INDEX_FILE": str(lock)})
+            repo.git.read_tree("-i", "-m", base, sha, env={"GIT_INDEX_FILE": str(lock)})
             try:
-                repo.git.update_ref("-m", message.splitlines()[0], "HEAD", commit.hexsha, old)
-            except (CommandError, OSError):
+                repo.git.update_ref("-m", message.splitlines()[0], "HEAD", sha, old)
+            except (CommandError, OSError) as e:
                 # An error reported after the ref changed is not a failed save.
-                if not repo.head.is_valid() or repo.head.commit != commit:
+                current = GitManager._head(repo)
+                if current is None or current.hexsha != sha:
+                    if current != head or ".lock" in str(getattr(e, "stderr", "")):
+                        raise _HeadBusyError(str(e)) from e
                     raise
         except BaseException:
             lock.unlink(missing_ok=True)
@@ -218,14 +293,13 @@ __pycache__/
             # Roll back only our own ref update, while the original index is
             # still locked. Never undo the file if the commit remains published.
             try:
-                repo.git.update_ref("HEAD", old, commit.hexsha)
+                repo.git.update_ref("HEAD", old, sha)
             except (GitCommandError, OSError):
-                logger.critical("Published %s but could not reconcile the Git index", commit.hexsha)
-                return commit.hexsha
+                logger.critical("Published %s but could not reconcile the Git index", sha)
+                return
             finally:
                 lock.unlink(missing_ok=True)
             raise
-        return commit.hexsha
 
     def _commit(
         self,
@@ -237,43 +311,102 @@ __pycache__/
         old_path: Path | None = None,
         skip_unchanged: bool = False,
     ) -> str | None:
-        """Commit only this note, never the user's unrelated staged changes.
-
-        Build the tree from HEAD in memory. IndexFile.from_tree temporarily
-        moves the real index aside, exposing it to concurrent native writers.
-        """
+        """Commit only this note, never the user's unrelated staged changes."""
         repo = self.repo
         if repo is None:
             return None
         path = path or self.base_dir / "notes" / f"{note_id}.md"
+        message = f"{action.capitalize()} note: {title}"
         with self._repo_lock, file_lock(self._write_lock):
             try:
                 rel = str(path.relative_to(self.base_dir))
-                head = repo.head.commit if repo.head.is_valid() else None
-                if head is not None:
-                    draft = IndexFile.new(repo, head.tree)
-                else:
-                    draft = repo.index
-                    draft.entries = {}
-                previous = None
-                if head is not None and action != "create":
-                    hint = str(old_path.relative_to(self.base_dir)) if old_path else rel
-                    previous = self._find_note_path_in_tree(head, note_id, hint)
-                if previous and (previous != rel or action == "delete"):
-                    del draft.entries[previous, 0]
-                if action != "delete":
-                    old = draft.entries.get((rel, 0))
-                    draft.add([rel], write=False)
-                    if skip_unchanged and old and old.binsha == draft.entries[rel, 0].binsha:
-                        return head.hexsha if head is not None else None
-                elif not previous:
-                    return None
-                sha = self._publish(repo, draft, head, f"{action.capitalize()} note: {title}")
-                logger.info(f"Git commit ({action}): {sha[:8]} - {title}")
-                return sha
+                hint = str(old_path.relative_to(self.base_dir)) if old_path else rel
+                retrying = False
+                for delay in (*HEAD_RETRY_DELAYS, None):
+                    try:
+                        sha, changed = self._commit_onto_head(
+                            repo, action, note_id, message, rel, hint, skip_unchanged, retrying
+                        )
+                        break
+                    except _HeadBusyError:
+                        if delay is None:
+                            raise
+                        retrying = True
+                        time.sleep(delay)
             except (CommandError, OSError, ValueError) as e:
                 logger.error(f"Git commit ({action}) failed: {e}")
                 return None
+        if sha is None or not changed:
+            return sha
+        logger.info(f"Git commit ({action}): {sha[:8]} - {title}")
+        # A slow hook, such as one that pushes, must not hold up other writers.
+        try:
+            self._run_hook(repo, Path(repo.index.path), "post-commit")
+        except (CommandError, OSError) as e:
+            logger.warning(f"Git post-commit hook failed after {sha[:8]}: {e}")
+        return sha
+
+    def _commit_onto_head(
+        self,
+        repo: Repo,
+        action: str,
+        note_id: UUID,
+        message: str,
+        rel: str,
+        hint: str,
+        skip_unchanged: bool,
+        hold_index: bool,
+    ) -> tuple[str | None, bool]:
+        """Return the commit that has the note's current state, and whether it is new.
+
+        Holding the index lock throughout, as git does to commit given paths,
+        stops native commits from moving HEAD again before this one is ready.
+        """
+        lock = self._lock_index(Path(repo.index.path)) if hold_index else None
+        try:
+            head = self._head(repo)
+            sha = self._prepare(repo, head, action, note_id, message, rel, hint, skip_unchanged)
+            changed = sha is not None and (head is None or sha != head.hexsha)
+        except BaseException:
+            if lock:
+                lock.unlink(missing_ok=True)
+            raise
+        if sha is not None and changed:
+            self._publish(repo, head, sha, message, lock)
+        elif lock:
+            lock.unlink(missing_ok=True)
+        return sha, changed
+
+    def _prepare(
+        self,
+        repo: Repo,
+        head: Commit | None,
+        action: str,
+        note_id: UUID,
+        message: str,
+        rel: str,
+        hint: str,
+        skip_unchanged: bool,
+    ) -> str | None:
+        """Build the commit in a private index, so hooks never see the user's staging."""
+        previous = None
+        if head is not None and action != "create":
+            previous = self._find_note_path_in_tree(head, note_id, hint)
+        if action == "delete" and not previous:
+            return None
+        with TemporaryDirectory(dir=repo.git_dir) as tmp:
+            index = Path(tmp) / "index"
+            env = self._env(index)
+            if head is not None:
+                repo.git.read_tree("--no-sparse-checkout", head.hexsha, env=env)
+            if previous and (previous != rel or action == "delete"):
+                repo.git.update_index("--force-remove", "--", previous, env=env)
+            if action != "delete":
+                # Applies clean filters and line-ending attributes, but not ignore rules.
+                repo.git.update_index("--add", "--replace", "--", rel, env=env)
+            if skip_unchanged and head and repo.git.write_tree(env=env) == head.tree.hexsha:
+                return head.hexsha
+            return self._write_commit(repo, index, head, message)
 
     def commit_create(self, note_id: UUID, title: str, path: Path | None = None) -> str | None:
         """Commit a newly created note."""
@@ -330,9 +463,26 @@ __pycache__/
             return named == note_id
         try:
             check_note_size(path, blob.size)
-            return parse_note(blob.data_stream.read().decode("utf-8")).id == note_id
-        except (ValueError, NoteTooLargeError):
+            try:
+                return parse_note(blob.data_stream.read().decode("utf-8")).id == note_id
+            except ValueError:
+                # Only a filter such as encryption hides the ID, so try that last.
+                return parse_note(GitManager._checkout_text(blob)).id == note_id
+        except (GitCommandError, ValueError, NoteTooLargeError):
             return False
+
+    @staticmethod
+    def _checkout_text(blob: Blob) -> str:
+        """Read a blob as a checkout would write it, undoing any clean filter."""
+        data: bytes = blob.repo.git.cat_file(
+            "--filters",
+            f"--path={blob.path}",
+            blob.hexsha,
+            stdout_as_string=False,
+            strip_newline_in_stdout=False,
+        )
+        check_note_size(str(blob.path), len(data))
+        return data.decode("utf-8")
 
     @staticmethod
     def _find_note_path_in_tree(
@@ -483,8 +633,7 @@ __pycache__/
                 return None
             blob = commit.tree / note_path
             check_note_size(note_path, blob.size)
-            content: str = blob.data_stream.read().decode("utf-8")
-            return content
+            return self._checkout_text(blob)
         except (BadName, KeyError, GitCommandError, ValueError, NoteTooLargeError) as e:
             logger.warning(f"Failed to get version content: {e}")
             return None

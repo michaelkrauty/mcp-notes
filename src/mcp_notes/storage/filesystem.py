@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterator
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
+from stat import S_IMODE
 from uuid import UUID, uuid4
 
 from mcp_notes.constants import normalize_tag
@@ -16,8 +17,9 @@ from mcp_notes.settings import settings
 from mcp_notes.storage.fileops import (
     NoteTooLargeError,
     check_note_size,
+    normalize_newlines,
     read_note_bytes,
-    read_note_text,
+    read_note_text,  # noqa: F401  Imported from here by the embedding migration
 )
 from mcp_notes.storage.fileops import atomic_write as _atomic_write
 from mcp_notes.storage.fileops import file_lock as _file_lock
@@ -27,6 +29,7 @@ from mcp_notes.storage.parser import (
     parse_note,
     read_parsed_note,
     serialize_note,
+    update_note,
 )
 from mcp_notes.storage.slugify import (
     build_filename,
@@ -482,6 +485,7 @@ class NoteStore:
         with _file_lock(note_lock_path):
             # NOW read path from UUID index (inside lock, so path is stable)
             old_path = self._current_path(note_id)
+            original = read_note_bytes(old_path)
             parsed = read_parsed_note(old_path, note_id)
             if expected is not None and (
                 (tags is not None and expected.tags != parsed.tags)
@@ -493,7 +497,6 @@ class NoteStore:
 
             # Determine new values
             new_title = title if title is not None else parsed.title
-            new_body = content if content is not None else parsed.body
 
             if tags is not None:
                 new_tags = list(dict.fromkeys(n for n in (normalize_tag(t) for t in tags) if n))
@@ -506,24 +509,20 @@ class NoteStore:
             # imported note. The read side treats frontmatter links as live
             # edges, so rebuilding from the body alone would silently drop them
             # on an unrelated tags/title/category update.
-            inline_links = extract_inline_links(new_body)
+            inline_links = extract_inline_links(parsed.body if content is None else content)
             if content is None:
                 inline_links = list(dict.fromkeys(inline_links + parsed.links))
 
             # Update modified timestamp
             now = datetime.now(UTC)
 
-            # Serialize WITHOUT category
-            file_content = serialize_note(
-                note_id=note_id,
+            file_content = update_note(
+                original.decode("utf-8"),
                 title=new_title,
-                body=new_body,
-                tags=new_tags if new_tags else None,
-                category=None,  # Category derived from path
-                links=inline_links if inline_links else None,
-                created=parsed.created,
+                body=content,
+                tags=new_tags,
+                links=inline_links,
                 modified=now,
-                extra_frontmatter=parsed.raw_frontmatter,
             )
 
             # Keep a hand-edited filename and directory unless asked to change them.
@@ -535,13 +534,14 @@ class NoteStore:
             check_note_size(new_path, len(file_content.encode("utf-8")))
             if before_update is not None:
                 before_update(old_path, parsed.title)
-                if read_note_text(old_path) != parsed.content:
-                    raise OSError(f"Note changed during update: {old_path}")
+            if read_note_bytes(old_path) != original:
+                raise OSError(f"Note changed during update: {old_path}")
 
             if old_path != new_path:
                 self._validate_path(new_path)
                 new_path.parent.mkdir(parents=True, exist_ok=True)
-                _atomic_write(new_path, file_content, replace=False, sync_dir=True)
+                mode = S_IMODE(old_path.stat().st_mode)
+                _atomic_write(new_path, file_content, replace=False, sync_dir=True, mode=mode)
                 try:
                     old_path.unlink()
                 except OSError:
@@ -565,7 +565,7 @@ class NoteStore:
                 id=note_id,
                 title=new_title,
                 path=new_path.absolute(),
-                content=file_content,
+                content=normalize_newlines(file_content),  # As a later read returns it
                 tags=new_tags,
                 category=self._category_from_path(new_path),
                 links=inline_links,
@@ -602,6 +602,7 @@ class NoteStore:
             path = self._current_path(note_id)
             # Keep the exact bytes, including the original line endings, for rollback.
             original = read_note_bytes(path) if before_delete or after_delete else None
+            mode = S_IMODE(path.stat().st_mode)
             parsed = read_parsed_note(path, note_id)
             if before_delete is not None:
                 before_delete(path, parsed.title)
@@ -620,7 +621,9 @@ class NoteStore:
                     assert original is not None
                     self._validate_path(path)
                     with suppress(FileExistsError):
-                        _atomic_write(path, original.decode(), replace=False, sync_dir=True)
+                        _atomic_write(
+                            path, original.decode(), replace=False, sync_dir=True, mode=mode
+                        )
                     # Do not register a foreign or incomplete replacement as ours.
                     with suppress(OSError, ValueError, NoteTooLargeError):
                         read_parsed_note(path, note_id)

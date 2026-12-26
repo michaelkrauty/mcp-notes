@@ -3,12 +3,12 @@
 import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Timer
 from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
 
 import pytest
-from git import Git, GitCommandError, IndexFile
+from git import Git, GitCommandError
 
 from mcp_notes.services.note_service import NoteService
 from mcp_notes.settings import settings
@@ -66,10 +66,15 @@ async def test_native_writer_between_commit_and_publication(service, tmp_path, a
     git = service._git
     repo = git.repo
     other = tmp_path / "other"
-    original = IndexFile.commit
+    original = GitManager._write_commit
+    pending = True
 
     def commit_and_stage(*args, **kwargs):
+        nonlocal pending
         commit = original(*args, **kwargs)
+        if not pending:
+            return commit
+        pending = False
         other.write_text("staged")
         repo.git.add(other.name)
         if advance_head:
@@ -78,18 +83,18 @@ async def test_native_writer_between_commit_and_publication(service, tmp_path, a
         return commit
 
     note.path.write_text(note.content + " edit")
-    with patch.object(IndexFile, "commit", commit_and_stage):
+    with patch.object(GitManager, "_write_commit", staticmethod(commit_and_stage)):
         sha = git.commit_update(note.id, note.title, note.path)
 
     assert repo.git.show(":other") == "staged"
     assert other.read_text() == "unstaged"
+    assert sha == repo.head.commit.hexsha
+    assert repo.git.show(f"HEAD:{note.path.relative_to(tmp_path)}") == note.content + " edit"
     if advance_head:
-        assert sha is None
-        assert repo.head.commit.summary == "Native commit"
+        assert repo.head.commit.parents[0].summary == "Native commit"
+        assert repo.git.show("HEAD:other") == "staged"
         assert repo.git.write_tree() == repo.head.commit.tree.hexsha
-        assert repo.git.show(f"HEAD:{note.path.relative_to(tmp_path)}") == note.content
     else:
-        assert sha == repo.head.commit.hexsha
         assert "other" not in repo.head.commit.tree
         assert repo.git.diff("--cached", "--name-only") == "other"
 
@@ -272,7 +277,7 @@ async def test_delete_stops_if_an_external_edit_cannot_be_saved(service):
     note = (await service.create("First", "body")).note
     edited = note.content + " unsaved changes"
     note.path.write_text(edited)
-    with patch.object(IndexFile, "commit", side_effect=GitCommandError("git commit", 1)):
+    with patch.object(GitManager, "_write_commit", side_effect=GitCommandError("git commit", 1)):
         result = await service.delete(note.id)
     assert not result.success
     assert note.path.read_text() == edited
@@ -317,8 +322,12 @@ async def test_restore_failure_leaves_head_file_and_index_unchanged(service, fai
         return replace(src, dst)
 
     fault = {
-        "commit": patch.object(IndexFile, "commit", side_effect=GitCommandError("git commit", 1)),
-        "write": patch.object(IndexFile, "write", side_effect=OSError("Cannot write the index")),
+        "commit": patch.object(
+            GitManager, "_write_commit", side_effect=GitCommandError("git commit", 1)
+        ),
+        "write": patch(
+            "mcp_notes.storage.git.copyfile", side_effect=OSError("Cannot write the index")
+        ),
         "install": patch.object(os, "replace", fail_install),
     }[failure]
     with fault:
@@ -374,3 +383,171 @@ async def test_restore_finishes_publication_if_git_reports_a_late_ref_error(serv
     assert git.repo.git.write_tree() == git.repo.head.commit.tree.hexsha
     git.repo.git.add("other")
     assert git.repo.git.show(":other") == "external"
+
+
+def _hook(repo, name, script):
+    path = Path(repo.git.rev_parse("--path-format=absolute", "--git-path", f"hooks/{name}"))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"#!/bin/sh\n{script}\n")
+    path.chmod(0o755)
+
+
+@pytest.mark.parametrize("linked_worktree", [False, True])
+async def test_hooks_run_as_for_a_plain_commit(service, tmp_path, linked_worktree):
+    git, store = service._git, service._store
+    if linked_worktree:
+        root = tmp_path / "linked"
+        git.repo.git.worktree("add", "-b", "linked", str(root))
+        store, git = NoteStore(root), GitManager(root)
+        service = NoteService(store, git, AsyncMock(), service._integrity)
+    repo = git.repo
+    log = tmp_path / "hooks.log"
+    draft = git.base_dir / "draft.txt"
+    draft.write_text("staged")
+    repo.git.add(draft.name)
+    editing = Path(repo.git_dir) / "COMMIT_EDITMSG"
+    editing.write_text("a message the user is still writing")
+    _hook(repo, "pre-commit", f"echo pre $(git diff --cached --name-only) >> '{log}'")
+    append = r"""printf '\nprepared\n' >> "$1" """
+    _hook(repo, "prepare-commit-msg", f"echo prepare $2 >> '{log}'; {append}")
+    _hook(repo, "commit-msg", 'echo checked >> "$1"')
+    _hook(
+        repo,
+        "post-commit",
+        f"echo \"post $(git log -1 --format=%s) / $(git diff --cached --name-only)\" >> '{log}'"
+        "\nexit 1",
+    )
+
+    result = await service.create("Title", "body")
+    assert result.success
+    rel = result.note.path.relative_to(git.base_dir)
+    assert log.read_text().splitlines() == [
+        f"pre {rel}",
+        "prepare message",
+        "post Create note: Title / draft.txt",
+    ]
+    assert repo.head.commit.message == "Create note: Title\n\nprepared\nchecked"
+    assert editing.read_text() == "a message the user is still writing"
+    if linked_worktree:
+        git.close()
+
+
+@pytest.mark.parametrize("hook", ["pre-commit", "commit-msg"])
+async def test_rejecting_hook_leaves_head_and_index_alone(service, hook):
+    note = (await service.create("Title", "body")).note
+    repo = service._git.repo
+    head, tree = repo.head.commit, repo.git.write_tree()
+    _hook(repo, hook, "exit 1")
+    note.path.write_text(note.content + " edit")
+    assert service._git.commit_update(note.id, note.title, note.path) is None
+    assert repo.head.commit == head
+    assert repo.git.write_tree() == tree
+
+
+@pytest.mark.parametrize("name", ["plain.md", ":(top) *[x] sp\u00e5ce.md"])
+async def test_clean_filters_apply_to_commits_and_are_undone_for_history(service, tmp_path, name):
+    git = service._git
+    repo = git.repo
+    # Like encryption, this hides even the note's ID from a reader of the raw blob.
+    with repo.config_writer() as config:
+        config.set_value('filter "rot"', "clean", "tr a-zA-Z n-za-mN-ZA-M")
+        config.set_value('filter "rot"', "smudge", "tr a-zA-Z n-za-mN-ZA-M")
+    (tmp_path / ".gitattributes").write_text("*.md filter=rot\n")
+    note = (await service.create("Title", "secret text")).note
+    path = note.path.rename(note.path.with_name(name))
+    assert service._store.id_at(path) == note.id
+    edited = (await service.update(note.id, content="second text")).note
+
+    blobs = repo.git.ls_tree("-r", "-z", "HEAD", "notes").strip("\0").split("\0")
+    assert len(blobs) == 1
+    stored = repo.git.cat_file("blob", blobs[0].split()[2])
+    assert "second text" not in stored
+    assert "frpbaq grkg" in stored
+    assert not repo.git.status("--porcelain", "--", "notes")
+
+    history = git.get_history(note.id)
+    first = history[-1].commit_sha
+    assert "secret" not in repo.git.show(first)
+    assert git.get_version_content(note.id, first) == note.content
+    assert git.restore_version(note.id, first, note.title, edited.path)
+    assert path.read_text() == note.content
+    assert (await service.delete(note.id)).success
+    assert not repo.git.ls_files("notes")
+
+
+async def test_commit_waits_for_a_brief_index_lock_but_not_forever(service, monkeypatch):
+    note = (await service.create("Title", "body")).note
+    git = service._git
+    lock = Path(git.repo.index.path + ".lock")
+    note.path.write_text(note.content + " edit")
+    lock.touch()
+    release = Timer(0.5, lock.unlink)
+    release.start()
+    try:
+        assert git.commit_update(note.id, note.title, note.path)
+    finally:
+        release.join()
+
+    monkeypatch.setattr("mcp_notes.storage.git.INDEX_LOCK_TIMEOUT", 0.1)
+    head = git.repo.head.commit
+    lock.touch()
+    note.path.write_text(note.content + " again")
+    assert git.commit_update(note.id, note.title, note.path) is None
+    assert git.repo.head.commit == head
+    assert lock.exists()
+
+
+async def test_commit_retries_while_head_is_locked(service):
+    note = (await service.create("Title", "body")).note
+    git = service._git
+    lock = Path(git.repo.git_dir) / "HEAD.lock"
+    original = GitManager._write_commit
+    attempts = []
+
+    def lock_head_once(*args):
+        lock.unlink(missing_ok=True)
+        if not attempts:
+            lock.touch()
+        attempts.append(args)
+        return original(*args)
+
+    note.path.write_text(note.content + " edit")
+    with patch.object(GitManager, "_write_commit", staticmethod(lock_head_once)):
+        sha = git.commit_update(note.id, note.title, note.path)
+    assert len(attempts) == 2
+    assert sha == git.repo.head.commit.hexsha
+    assert not git.repo.is_dirty()
+
+
+async def test_commit_works_without_a_configured_identity(service, monkeypatch):
+    repo = service._git.repo
+    for key in ("user.name", "user.email"):
+        repo.git.config("--unset", key)
+    repo.git.config("user.useConfigOnly", "true")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    assert (await service.create("Title", "body")).success
+
+
+async def test_steady_native_commits_cannot_starve_a_note_commit(service):
+    note = (await service.create("Title", "body")).note
+    git = service._git
+    original = GitManager._write_commit
+    native = []
+
+    def commit_natively(*args):
+        sha = original(*args)
+        try:
+            git.repo.git.commit("--allow-empty", "-m", "Native commit")
+            native.append(True)
+        except GitCommandError as e:
+            assert "index.lock" in e.stderr
+            native.append(False)
+        return sha
+
+    note.path.write_text(note.content + " edit")
+    with patch.object(GitManager, "_write_commit", staticmethod(commit_natively)):
+        sha = git.commit_update(note.id, note.title, note.path)
+    assert native == [True, False]
+    assert sha == git.repo.head.commit.hexsha
+    assert not Path(git.repo.index.path + ".lock").exists()
+    assert not git.repo.is_dirty()

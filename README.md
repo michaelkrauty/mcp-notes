@@ -171,7 +171,7 @@ sources: [{type: note, id: uuid, location: "paragraph 3"}]
 
 `NOTES_DIR` (default `~/notes`) is the base directory. Actual note files live in the `notes/` subdirectory within it. The base directory also contains `.index/`, `.git/`, and `.locks/`.
 
-New notes use `{slug}-{uuid}.md` under category subdirectories. Metadata edits preserve the Markdown body's whitespace and custom frontmatter values, though YAML formatting can change. With Git enabled, the store saves external edits before destructive changes. Its commits leave unrelated staged files alone. History follows the UUID through moves and rewrites, including hand-named files with readable frontmatter. Reusing a path for another note does not combine their histories.
+New notes use `{slug}-{uuid}.md` under category subdirectories. Edits replace only the fields that change and keep the file's other frontmatter, comments, line endings, and permissions as written; frontmatter that cannot be edited safely in place is rewritten with the same values. With Git enabled, the store saves external edits before destructive changes. Its commits leave unrelated staged files alone and honor Git hooks, clean filters, and attributes. History follows the UUID through moves and rewrites, including hand-named files with readable frontmatter. Reusing a path for another note does not combine their histories.
 
 If Git fails after a note has been saved, the error identifies the saved note. Inspect that file before retrying a creation. Keep `.index/uuid_paths.json`: it also remembers which path owns an ID when copies disagree.
 
