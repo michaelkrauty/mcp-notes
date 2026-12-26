@@ -304,7 +304,7 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915
         category="Only notes in this category",
         after="Only notes created on or after this date",
         before="Only notes created before this date",
-        files="Print only the path of each matching file",
+        files="Print distinct local file paths, counting files toward the limit",
     )
     s.add_argument(
         "--similar", dest="similar_to", metavar="NOTE", help="Find notes similar to this one"
@@ -695,6 +695,8 @@ async def _execute(args: argparse.Namespace) -> Any:
     elif args.command == "facts verify" and args.revalidate:
         operation = "integrity.revalidate_fact_sources"
     values = _arguments(args)
+    if args.command == "search" and args.files:
+        values["files"] = True
     try:
         for name in ("note_id", "similar_to"):
             if name in values:
@@ -726,11 +728,15 @@ def _run_backend_command(args: argparse.Namespace, suggestion: str) -> int:
     _configure_logging(args.verbose, args.quiet)
     _prepare_input(args)
     result = asyncio.run(_execute(args))
-    if getattr(args, "files", False):
+    if args.command == "ls" and args.files:
         result = only_files(result)
     printer = Printer(json_output=args.json, quiet=args.quiet, no_color=args.no_color)
     # A search always leaves out what matches less well, so that is not worth a warning.
     ranked = any(getattr(args, name, None) for name in ("query", "similar_to"))
+    if args.command == "search" and args.query:
+        from mcp_notes.search.filters import parse_search_query  # noqa: PLC0415
+
+        ranked = bool(parse_search_query(args.query).query)
     printer.emit(result, ranked=ranked)
     if suggestion:
         printer.note(suggestion)

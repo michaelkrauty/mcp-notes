@@ -3,10 +3,12 @@
 import asyncio
 import hashlib
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
+from functools import cached_property
+from pathlib import Path
 from uuid import UUID
 
 from qdrant_client.models import (
@@ -44,7 +46,6 @@ from vector_core.storage.embedding_sources import stored_embedding_text
 from vector_core.storage.qdrant import sparse_indices
 
 from mcp_notes.indexing.chunker import chunk_note, generate_note_summary
-from mcp_notes.indexing.migration import NotesMigration
 from mcp_notes.models import IndexStatus
 from mcp_notes.settings import settings
 from mcp_notes.storage.filesystem import NoteStore
@@ -52,7 +53,7 @@ from mcp_notes.storage.parser import ParsedNote, parse_note
 
 logger = logging.getLogger(__name__)
 
-# Codebase ID for GlobalVocabulary registration
+# The old registration mixed all roots and has no per-document ownership.
 NOTES_CODEBASE_ID = "notes"
 NOTE_INDEX_VERSION = "complete-spans-v1"
 # Payload field naming the notes directory that wrote a note or chunk point.
@@ -61,10 +62,31 @@ NOTES_ROOT_KEY = "notes_root"
 
 _NOTE_POINTS = FieldCondition(key="type", match=MatchAny(any=["note", "chunk"]))
 
-# Physical names of migrated generations this process published and then
-# registered with the vocabulary. Process-wide, because the indexer a search
-# creates for one query can be the one that publishes.
-_registered_generations: set[str] = set()
+# A shared generation can have several contributing roots. Process-wide,
+# because the indexer a search creates for one query can be the publisher.
+_registered_generations: set[tuple[str, str]] = set()
+
+
+def notes_root_id(base_dir: str | Path) -> str:
+    """Directory identity shared by a note's points and its vocabulary registration."""
+    resolved = str(Path(base_dir).resolve())
+    return hashlib.sha256(resolved.encode()).hexdigest()[:16]
+
+
+def notes_codebase_id(base_dir: str | Path) -> str:
+    """Vocabulary owner for one notes directory, independent of its collection."""
+    return f"{NOTES_CODEBASE_ID}:{notes_root_id(base_dir)}"
+
+
+def notes_collection_name(base_dir: str | Path) -> str:
+    """Use the same directory as the vocabulary owner, including through symlinks."""
+    return settings.collection_name or generate_collection_name(
+        str(Path(base_dir).resolve()), prefix=settings.collection_prefix
+    )
+
+
+class _NoteOwnershipError(ValueError):
+    """A write would replace points that may belong to another notes directory."""
 
 
 class NoteIndexer:
@@ -98,7 +120,6 @@ class NoteIndexer:
         self.embedder = embedder or EmbeddingClient.from_settings(settings)
         self._global_vocab = global_vocab  # Use singleton if None
         self._collection_name: str | None = None
-        self._notes_root: str | None = None
         self._operation_generation: ContextVar[tuple[object, CollectionGeneration] | None] = (
             ContextVar("notes_collection_generation", default=None)
         )
@@ -149,19 +170,18 @@ class NoteIndexer:
     def logical_collection_name(self) -> str:
         """Get collection name based on notes directory."""
         if self._collection_name is None:
-            self._collection_name = settings.collection_name or generate_collection_name(
-                str(self.note_store.base_dir),
-                prefix=settings.collection_prefix,
-            )
+            self._collection_name = notes_collection_name(self.note_store.base_dir)
         return self._collection_name
+
+    @cached_property
+    def codebase_id(self) -> str:
+        """The registration shared by all generations of this notes directory."""
+        return notes_codebase_id(self.note_store.base_dir)
 
     @property
     def notes_root(self) -> str:
         """Stable, non-reversible identifier of the notes directory, stored on its points."""
-        if self._notes_root is None:
-            resolved = str(self.note_store.base_dir.resolve())
-            self._notes_root = hashlib.sha256(resolved.encode()).hexdigest()[:16]
-        return self._notes_root
+        return self.codebase_id.removeprefix(f"{NOTES_CODEBASE_ID}:")
 
     @asynccontextmanager
     async def collection_operation(self) -> AsyncIterator[CollectionGeneration]:
@@ -201,7 +221,8 @@ class NoteIndexer:
             self.storage, self.logical_collection_name, self.embedder
         )
         if generation is None or (
-            generation.migrated and generation.physical_name not in _registered_generations
+            generation.migrated
+            and (generation.physical_name, self.codebase_id) not in _registered_generations
         ):
             return None
         return generation
@@ -300,10 +321,9 @@ class NoteIndexer:
         held: dict[str, list[set[str]]] = {}
         indexed: dict[str, str] = {}
         if force:
-            stored = await self._stored_note_ids()
+            stored, foreign = await self._stored_note_ids()
         else:
-            held, unusable = await self._stored_documents()
-            stored = held.keys() | unusable
+            held, stored, foreign = await self._stored_documents()
             indexed = await self._get_indexed_hashes()
 
         # Single pass: collect notes to index AND tokens for GlobalVocabulary
@@ -316,6 +336,8 @@ class NoteIndexer:
         for parsed, category in self.note_store.iter_all():
             total_notes += 1
             note_id = str(parsed.id)
+            if note_id in foreign:
+                raise _NoteOwnershipError(f"Note {note_id} is indexed by another notes directory")
             seen.add(note_id)
 
             # GlobalVocabulary needs ALL notes for IDF statistics
@@ -328,8 +350,7 @@ class NoteIndexer:
             tokens_per_doc.extend(note_tokens)
             notes_to_index.append((parsed, category, note_tokens))
 
-        # Register this codebase's vocabulary
-        self.global_vocab.register_codebase(NOTES_CODEBASE_ID, tokens_per_doc)
+        self._register_vocabulary(tokens_per_doc)
 
         if not force:
             await self._mark_notes_root(stored & seen)
@@ -337,7 +358,8 @@ class NoteIndexer:
             stored - seen, found_notes=bool(seen), force=force
         )
         # Half-written notes; a removed note's pending summary went with it
-        pending = {note_id for note_id, note_hash in indexed.items() if not note_hash} - removed
+        pending = {note_id for note_id, note_hash in indexed.items() if not note_hash}
+        pending -= removed | foreign
 
         if not notes_to_index:
             logger.info("No notes to index")
@@ -467,8 +489,8 @@ class NoteIndexer:
 
     async def _stored_texts(
         self, *conditions: FieldCondition
-    ) -> AsyncIterator[tuple[str, str, list[int] | None]]:
-        """``(note_id, text, sparse indices)`` of each stored canonical point that matches.
+    ) -> AsyncIterator[tuple[str, str | None, str, list[int] | None]]:
+        """ID, owner, text and sparse indices of each matching canonical point.
 
         The text is empty for a point whose payload predates retained embedding
         text. It still counts as a document.
@@ -478,6 +500,7 @@ class NoteIndexer:
             [*conditions, _NOTE_POINTS],
             payload_fields=[
                 "note_id",
+                NOTES_ROOT_KEY,
                 "embedding_text",
                 "embedding_text_field",
                 "content",
@@ -494,33 +517,47 @@ class NoteIndexer:
                 text = None
             if text is None:
                 text = payload.get("content")
-            yield payload["note_id"], text if isinstance(text, str) else "", sparse_indices(record)
+            yield (
+                payload["note_id"],
+                payload.get(NOTES_ROOT_KEY),
+                text if isinstance(text, str) else "",
+                sparse_indices(record),
+            )
 
-    async def _stored_token_sets(self, *conditions: FieldCondition) -> list[tuple[str, set[str]]]:
-        """``(note_id, tokens)`` for each stored canonical note or chunk point that matches."""
+    async def _stored_token_sets(
+        self, *conditions: FieldCondition
+    ) -> list[tuple[str, str | None, set[str]]]:
+        """ID, owner and registered tokens for each matching canonical point."""
         return [
-            (note_id, self.global_vocab.registered_tokens(text, indices))
-            async for note_id, text, indices in self._stored_texts(*conditions)
+            (note_id, root, self.global_vocab.registered_tokens(text, indices))
+            async for note_id, root, text, indices in self._stored_texts(*conditions)
         ]
 
-    async def _stored_documents(self) -> tuple[dict[str, list[set[str]]], set[str]]:
-        """The token sets of every stored note, and the notes with an unusable keyword vector.
+    async def _stored_documents(
+        self,
+    ) -> tuple[dict[str, list[set[str]]], set[str], set[str]]:
+        """Reusable token sets, stored note IDs and IDs reserved by other roots.
 
-        Such a vector is missing or refers to a vocabulary that no longer
-        exists, so keyword search cannot find the note.
+        A missing keyword vector, or one referring to a vocabulary that no
+        longer exists, makes the whole note ineligible for reuse.
         """
         documents: dict[str, list[set[str]]] = {}
         unusable: set[str] = set()
-        async for note_id, text, indices in self._stored_texts():
+        foreign: set[str] = set()
+        async for note_id, root, text, indices in self._stored_texts():
+            if root is not None and root != self.notes_root:
+                foreign.add(note_id)
+                continue
             tokens = self.global_vocab.vector_tokens(text, indices)
             if tokens is None:
                 tokens = set(self.global_vocab.tokenize(text))
                 if tokens:
                     unusable.add(note_id)
             documents.setdefault(note_id, []).append(tokens)
-        for note_id in unusable:
-            del documents[note_id]
-        return documents, unusable
+        stored = documents.keys() - foreign
+        for note_id in unusable | foreign:
+            documents.pop(note_id, None)
+        return documents, stored, foreign
 
     async def _indexed_token_sets(self, note_id: UUID) -> list[set[str]]:
         """Token sets currently registered for a note, one per stored canonical point.
@@ -530,7 +567,50 @@ class NoteIndexer:
         stored = await self._stored_token_sets(
             FieldCondition(key="note_id", match=MatchValue(value=str(note_id)))
         )
-        return [tokens for _, tokens in stored]
+        if stored:
+            owned, unmarked = self._classify_notes((key, root) for key, root, _ in stored)
+            if not owned and not (unmarked and self.note_store.locate(note_id)):
+                raise _NoteOwnershipError(f"Cannot establish ownership of indexed note {note_id}")
+        return [tokens for _, _, tokens in stored]
+
+    def _retire_legacy_vocabulary(self) -> None:
+        # Only retire the aggregate after a successful scoped registration.
+        # Unregister also handles old contributions with no document count.
+        try:
+            self.global_vocab.unregister_codebase(NOTES_CODEBASE_ID)
+        except Exception as e:
+            logger.warning(f"Could not retire the legacy notes vocabulary; will retry: {e}")
+
+    def _register_vocabulary(self, documents: list[set[str]]) -> None:
+        self.global_vocab.register_codebase(self.codebase_id, documents)
+        self._retire_legacy_vocabulary()
+
+    async def _register_stored_vocabulary(self) -> None:
+        """Recover this root's contribution without rewriting any vectors."""
+        stored = await self._stored_token_sets()
+        owned, unmarked = self._classify_notes((key, root) for key, root, _ in stored)
+        # Only a local file can attribute a legacy group in a shared collection.
+        claimed = {key for key in unmarked if self.note_store.locate(UUID(key))}
+        owned.update(claimed)
+        self._register_vocabulary([tokens for key, _, tokens in stored if key in owned])
+        await self._mark_notes_root(claimed)
+
+    async def _prepare_vocabulary_delta(self) -> bool:
+        """Seed a missing root before subtracting any of its stored points.
+
+        The old aggregate cannot be split by root. Even after another root
+        retired it, the first edit or delete here must recover all siblings.
+        A failed recovery must not establish a partial registration by delta.
+        """
+        try:
+            if not self.global_vocab.get_codebase_doc_count(self.codebase_id):
+                await self._register_stored_vocabulary()
+            elif self.global_vocab.get_codebase_doc_count(NOTES_CODEBASE_ID):
+                self._retire_legacy_vocabulary()
+        except Exception as e:
+            logger.warning(f"Could not restore the notes vocabulary before a change: {e}")
+            return False
+        return True
 
     async def _register_published_generation(self, generation: CollectionGeneration) -> None:
         """Register the notes contribution from a generation this process published.
@@ -541,26 +621,22 @@ class NoteIndexer:
         and the single-note deltas that follow read it back as the registered
         state, so register its canonical points owned by this store, as
         index_all would. vector-core keeps returning the publishing binding,
-        so a process-wide memo makes this run once per generation. A failure
+        so a process-wide memo runs this once per root and generation. A failure
         is logged and the next operation retries.
         """
-        if not generation.migrated or generation.physical_name in _registered_generations:
+        key = generation.physical_name, self.codebase_id
+        if not generation.migrated or key in _registered_generations:
             return
         try:
             await self._ensure_global_vocab()
-            stored = await self._stored_token_sets()
-            ownership = NotesMigration(self)
-            owned = {note_id for note_id, _ in stored if ownership.owns_note(UUID(note_id))}
-            self.global_vocab.register_codebase(
-                NOTES_CODEBASE_ID, [tokens for note_id, tokens in stored if note_id in owned]
-            )
+            await self._register_stored_vocabulary()
         except Exception as e:
             logger.warning(
                 f"Could not register the published notes generation "
                 f"{generation.physical_name} with the vocabulary; retrying next operation: {e}"
             )
             return
-        _registered_generations.add(generation.physical_name)
+        _registered_generations.add(key)
 
     def _update_vocabulary(
         self,
@@ -581,7 +657,7 @@ class NoteIndexer:
         """
         try:
             self.global_vocab.update_codebase_incremental(
-                NOTES_CODEBASE_ID,
+                self.codebase_id,
                 added_tokens=added_tokens,
                 removed_tokens=removed_tokens,
                 net_doc_change=net_doc_change,
@@ -700,7 +776,9 @@ class NoteIndexer:
         # Register the delta before _index_note vectorizes (invariant 1)
         added = self._note_token_sets(parsed)
         removed = await self._indexed_token_sets(note_id)
-        applied = self._update_vocabulary(added, removed, len(added) - len(removed))
+        applied = await self._prepare_vocabulary_delta() and self._update_vocabulary(
+            added, removed, len(added) - len(removed)
+        )
 
         try:
             # Index with category from path - returns new chunk count
@@ -736,7 +814,12 @@ class NoteIndexer:
         await self._ensure_global_vocab()
         try:
             stored = await self._indexed_token_sets(note_id)
+        except _NoteOwnershipError:
+            raise
         except Exception as e:
+            if settings.collection_name:
+                # A failed ownership read cannot authorize a shared deletion.
+                raise
             # Deletion must proceed even if the stored text cannot be read; the
             # cost is a stale contribution that the next index_all repairs.
             logger.warning(
@@ -744,8 +827,9 @@ class NoteIndexer:
                 f"index; its vocabulary contribution is left in place: {e}"
             )
             stored = []
+        registered = await self._prepare_vocabulary_delta()
         await self._delete_note_points(note_id)
-        if stored:
+        if stored and registered:
             self._update_vocabulary([], stored, -len(stored))
 
     async def _index_note(
@@ -910,19 +994,22 @@ class NoteIndexer:
             wait=True,
         )
 
-    async def _stored_note_ids(self) -> set[str]:
-        """IDs of the notes with canonical note or chunk points in the bound generation."""
+    async def _stored_note_ids(self) -> tuple[set[str], set[str]]:
+        """Stored note IDs and IDs reserved by other roots, without fetching vectors."""
         payloads = await self.storage.scroll_points(
             self.collection_name,
             filter_conditions=[_NOTE_POINTS],
-            payload_fields=["note_id", FRAGMENT_KEY],
+            payload_fields=["note_id", NOTES_ROOT_KEY, FRAGMENT_KEY],
             max_results=0,
         )
-        return {
-            payload["note_id"]
-            for payload in payloads
-            if payload.get("note_id") and not is_derived_fragment(payload)
-        }
+        stored: set[str] = set()
+        foreign: set[str] = set()
+        for payload in payloads:
+            if (note_id := payload.get("note_id")) and not is_derived_fragment(payload):
+                stored.add(note_id)
+                if (root := payload.get(NOTES_ROOT_KEY)) is not None and root != self.notes_root:
+                    foreign.add(note_id)
+        return stored - foreign, foreign
 
     async def _remove_vanished_notes(
         self, unseen: set[str], *, found_notes: bool, force: bool
@@ -1012,7 +1099,7 @@ class NoteIndexer:
                 f"their vocabulary documents stay unregistered: {e}"
             )
             return
-        added = [tokens for _, tokens in stored]
+        added = [tokens for _, _, tokens in stored]
         if added:
             self._update_vocabulary(added, [], len(added))
 
@@ -1040,19 +1127,30 @@ class NoteIndexer:
             payload_fields=["note_id", NOTES_ROOT_KEY, FRAGMENT_KEY],
             max_results=0,
         )
-        roots: dict[str, set[str | None]] = {}
-        for payload in payloads:
-            if not is_derived_fragment(payload):
-                roots.setdefault(payload["note_id"], set()).add(payload.get(NOTES_ROOT_KEY))
+        owned, unmarked = self._classify_notes(
+            (payload["note_id"], payload.get(NOTES_ROOT_KEY))
+            for payload in payloads
+            if not is_derived_fragment(payload)
+        )
+        return owned, len(unmarked)
+
+    def _classify_notes(
+        self, points: Iterable[tuple[str, str | None]]
+    ) -> tuple[set[str], set[str]]:
+        """Return owned and unattributed groups. A foreign marker excludes the whole UUID."""
+        roots: dict[str, set[str]] = {}
+        for note_id, root in points:
+            markers = roots.setdefault(note_id, set())
+            if root is not None:
+                markers.add(root)
         dedicated = not settings.collection_name
         owned: set[str] = set()
-        unmarked = 0
-        for note_id, markers in roots.items():
-            marked = markers - {None}
+        unmarked: set[str] = set()
+        for note_id, marked in roots.items():
             if marked == {self.notes_root} or (not marked and dedicated):
                 owned.add(note_id)
             elif not marked:
-                unmarked += 1
+                unmarked.add(note_id)
         return owned, unmarked
 
     async def _mark_notes_root(self, note_ids: set[str]) -> None:

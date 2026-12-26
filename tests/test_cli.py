@@ -742,13 +742,16 @@ def test_files_prints_paths_only(monkeypatch, capsys, stored):
     out = run(capsys, "ls", "--files", "--json", "--sort", "title", "-n", "1")[1]
     assert json.loads(out) == {"results": [one], "truncated": True, "notes": []}
 
-    # A note can have several hits, and one of another directory has no path.
-    hits = [{"id": "1", "path": path} for path in (two, one, two, None)]
-    op = AsyncMock(return_value=make_list_envelope(hits, truncated=True))
+    # The operation must count files before the limit, not the printer afterwards.
+    op = AsyncMock(return_value=make_list_envelope([two, one], truncated=True))
     monkeypatch.setattr(search, "search_notes", op)
-    code, out, err = run(capsys, "some", "words", "--files")
+    code, out, err = run(capsys, "some", "words", "--files", "-n", "2")
     assert (code, out, err) == (0, f"{two}\n{one}\n", "")
-    op.assert_awaited_once_with(query="some words")
+    op.assert_awaited_once_with(query="some words", files=True, limit=2)
+    # Inline filters alone list matches, just like the corresponding options.
+    for args in (("tag:work",), ("-t", "work")):
+        code, _, err = run(capsys, *args, "--files", "-n", "2")
+        assert code == 0 and "showing only the first 2 results" in err
 
 
 def test_show_one_or_several_notes(capsys, stored):

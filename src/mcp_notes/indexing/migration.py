@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from uuid import UUID
 
 from qdrant_client.models import FieldCondition, MatchValue
@@ -19,12 +19,9 @@ from vector_core.storage.embedding_migration import (
 from vector_core.storage.embedding_sources import stored_embedding_text
 
 from mcp_notes.indexing.chunker import chunk_note, generate_note_summary
+from mcp_notes.indexing.indexer import NOTES_ROOT_KEY, NoteIndexer
 from mcp_notes.storage.filesystem import NoteTooLargeError, read_note_text
 from mcp_notes.storage.parser import ParsedNote, parse_note
-
-if TYPE_CHECKING:
-    from mcp_notes.indexing.indexer import NoteIndexer
-
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +48,9 @@ class NotesMigration:
             self._notes = self._snapshot()
         return self._notes
 
-    def owns_note(self, note_id: UUID) -> bool:
+    def owns_note(self, note_id: UUID, marker: str | None = None) -> bool:
+        if marker is not None and marker != self.indexer.notes_root:
+            return False
         path = self.indexer.note_store.get_note_path(note_id)
         root = self.indexer.note_store.notes_dir
         if path is None or not path.is_relative_to(root):
@@ -70,7 +69,7 @@ class NotesMigration:
             note_id = UUID(payload["note_id"])
             # Shared collections can contain notes owned by another directory.
             # Absence from this store is not evidence that those notes were deleted.
-            if self.owns_note(note_id):
+            if self.owns_note(note_id, payload.get(NOTES_ROOT_KEY)):
                 return self._resolve_owned_note(note_id, payload)
         return await resolve_shared_embedding_text(payload)
 
@@ -151,13 +150,17 @@ class NotesMigration:
         payloads = await self.indexer.storage.scroll_points(physical_name, max_results=0)
         summaries: set[UUID] = set()
         chunks: set[UUID] = set()
+        foreign: set[UUID] = set()
         for payload in payloads:
             if is_derived_fragment(payload):
                 continue
             if payload.get("type") not in {"note", "chunk"}:
                 continue
             note_id = UUID(payload["note_id"])
-            if not self.owns_note(note_id):
+            marker = payload.get(NOTES_ROOT_KEY)
+            if marker is not None and marker != self.indexer.notes_root:
+                foreign.add(note_id)
+            if not self.owns_note(note_id, marker):
                 continue
             (summaries if payload["type"] == "note" else chunks).add(note_id)
             await self.resolve_text(payload)
@@ -171,6 +174,8 @@ class NotesMigration:
             self._rebuild_ids.update(readable_orphans & self._source_notes().keys())
         if not self._rebuild_ids:
             return
+        if self._rebuild_ids & foreign:
+            raise EmbeddingMigrationError("Cannot rebuild a note with conflicting root markers")
         # Complete the scan before changing candidate points. Unlike iter_all,
         # this scan propagates traversal and parsing errors instead of skipping.
         notes = self._source_notes()
@@ -180,8 +185,6 @@ class NotesMigration:
 
         # This temporary indexer only writes the candidate and does not resolve
         # a generation or own the shared clients.
-        from mcp_notes.indexing.indexer import NoteIndexer  # noqa: PLC0415
-
         candidate = NoteIndexer(
             note_store=self.indexer.note_store,
             storage=self.indexer.storage,

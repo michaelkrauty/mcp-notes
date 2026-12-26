@@ -1,18 +1,33 @@
 """Git versioning for notes."""
 
 import logging
-import subprocess
+import os
 import threading
+from collections.abc import Iterator
 from datetime import UTC, datetime
+from itertools import islice
 from pathlib import Path
+from shutil import copyfile
+from stat import S_ISREG
+from tempfile import TemporaryDirectory
+from typing import TypeGuard
 from uuid import UUID
 
-from git import GitCommandError, InvalidGitRepositoryError, Repo
-from git.exc import BadName
+from git import GitCommandError, IndexFile, InvalidGitRepositoryError, Repo
+from git.exc import BadName, CommandError
 from git.objects import Blob, Commit
 
 from mcp_notes.models import NoteVersion
 from mcp_notes.settings import settings
+from mcp_notes.storage.fileops import (
+    NoteTooLargeError,
+    atomic_write,
+    check_note_size,
+    file_lock,
+    read_note_bytes,
+)
+from mcp_notes.storage.filesystem import NoteNotFoundError, NoteStore, PathTraversalError
+from mcp_notes.storage.parser import parse_note, read_parsed_note
 from mcp_notes.storage.slugify import extract_uuid_from_filename
 
 logger = logging.getLogger(__name__)
@@ -39,7 +54,7 @@ class GitManager:
     Git-based versioning for notes.
 
     Auto-commits on note creation, update, and deletion.
-    Supports tracking file moves/renames with --follow.
+    Tracks notes by UUID across moves and renames.
     """
 
     def __init__(self, notes_dir: Path | None = None):
@@ -51,9 +66,8 @@ class GitManager:
         """
         self.base_dir = Path(notes_dir or settings.dir)
         self._repo: Repo | None = None
-        # Instance-level lock - allows different GitManager instances to operate
-        # on different repos concurrently while protecting each repo from corruption
         self._repo_lock = threading.RLock()
+        self._write_lock = self.base_dir / ".locks" / "git"
 
     def close(self) -> None:
         """Release GitPython resources without opening an unused repository."""
@@ -71,12 +85,14 @@ class GitManager:
         if self._repo is not None:
             return self._repo
 
-        try:
-            self._repo = Repo(self.base_dir)
-            self._ensure_locks_excluded(self._repo)
-        except InvalidGitRepositoryError:
-            # Initialize new repo
-            self._repo = self._init_repo()
+        with self._repo_lock, file_lock(self._write_lock):
+            if self._repo is None:
+                try:
+                    repo = Repo(self.base_dir)
+                    self._ensure_locks_excluded(repo)
+                except InvalidGitRepositoryError:
+                    repo = self._init_repo()
+                self._repo = repo
 
         return self._repo
 
@@ -153,7 +169,10 @@ class GitManager:
 __pycache__/
 .venv/
 """
-            gitignore.write_text(gitignore_content)
+            if not gitignore.exists():
+                gitignore.write_text(gitignore_content)
+            else:
+                self._ensure_locks_excluded(repo)
 
             # Initial commit
             repo.index.add([".gitignore"])
@@ -162,118 +181,115 @@ __pycache__/
             logger.info(f"Initialized git repository at {self.base_dir}")
             return repo
 
-    def commit_create(self, note_id: UUID, title: str, path: Path | None = None) -> str | None:
-        """
-        Commit a newly created note.
+    @staticmethod
+    def _publish(repo: Repo, draft: IndexFile, head: Commit | None, message: str) -> str:
+        """Prepare both the commit and the working index before advancing HEAD."""
+        with TemporaryDirectory(dir=repo.git_dir) as tmp:
+            # Hooks should see the proposed tree, never the user's staged changes.
+            draft.write(Path(tmp) / "index", ignore_extension_data=True)
+            commit = draft.commit(message, parent_commits=[head] if head else [], head=False)
 
-        Args:
-            note_id: Note UUID
-            title: Note title
-            path: Explicit path to note file (optional, for new nested structure)
+        old = head.hexsha if head else Commit.NULL_HEX_SHA
+        base = old if head else repo.git.hash_object("-t", "tree", os.devnull)
+        index = Path(repo.index.path)
+        lock = index.with_name(index.name + ".lock")
+        lock.touch(exist_ok=False)
+        try:
+            # Snapshot only under Git's index lock. A native two-tree merge
+            # preserves unrelated staging, rejects conflicts and updates TREE.
+            if index.exists():
+                copyfile(index, lock)
+            else:
+                repo.index.write(lock)
+            repo.git.read_tree("-i", "-m", base, commit.hexsha, env={"GIT_INDEX_FILE": str(lock)})
+            try:
+                repo.git.update_ref("-m", message.splitlines()[0], "HEAD", commit.hexsha, old)
+            except (CommandError, OSError):
+                # An error reported after the ref changed is not a failed save.
+                if not repo.head.is_valid() or repo.head.commit != commit:
+                    raise
+        except BaseException:
+            lock.unlink(missing_ok=True)
+            raise
 
-        Returns:
-            Commit SHA or None if git disabled
+        try:
+            lock.replace(index)
+        except OSError:
+            # Roll back only our own ref update, while the original index is
+            # still locked. Never undo the file if the commit remains published.
+            try:
+                repo.git.update_ref("HEAD", old, commit.hexsha)
+            except (GitCommandError, OSError):
+                logger.critical("Published %s but could not reconcile the Git index", commit.hexsha)
+                return commit.hexsha
+            finally:
+                lock.unlink(missing_ok=True)
+            raise
+        return commit.hexsha
+
+    def _commit(
+        self,
+        action: str,
+        note_id: UUID,
+        title: str,
+        path: Path | None,
+        *,
+        old_path: Path | None = None,
+        skip_unchanged: bool = False,
+    ) -> str | None:
+        """Commit only this note, never the user's unrelated staged changes.
+
+        Build the tree from HEAD in memory. IndexFile.from_tree temporarily
+        moves the real index aside, exposing it to concurrent native writers.
         """
         repo = self.repo
         if repo is None:
             return None
-
-        if path is not None:
-            rel_path = path.relative_to(self.base_dir)
-        else:
-            # Fallback for legacy - should not be used in new system
-            rel_path = Path("notes") / f"{note_id}.md"
-
-        with self._repo_lock:
+        path = path or self.base_dir / "notes" / f"{note_id}.md"
+        with self._repo_lock, file_lock(self._write_lock):
             try:
-                repo.index.add([str(rel_path)])
-                commit = repo.index.commit(f"Create note: {title}")
-                logger.info(f"Git commit (create): {commit.hexsha[:8]} - {title}")
-                return commit.hexsha
-            except GitCommandError as e:
-                logger.error(f"Git commit failed: {e}")
+                rel = str(path.relative_to(self.base_dir))
+                head = repo.head.commit if repo.head.is_valid() else None
+                if head is not None:
+                    draft = IndexFile.new(repo, head.tree)
+                else:
+                    draft = repo.index
+                    draft.entries = {}
+                previous = None
+                if head is not None and action != "create":
+                    hint = str(old_path.relative_to(self.base_dir)) if old_path else rel
+                    previous = self._find_note_path_in_tree(head, note_id, hint)
+                if previous and (previous != rel or action == "delete"):
+                    del draft.entries[previous, 0]
+                if action != "delete":
+                    old = draft.entries.get((rel, 0))
+                    draft.add([rel], write=False)
+                    if skip_unchanged and old and old.binsha == draft.entries[rel, 0].binsha:
+                        return head.hexsha if head is not None else None
+                elif not previous:
+                    return None
+                sha = self._publish(repo, draft, head, f"{action.capitalize()} note: {title}")
+                logger.info(f"Git commit ({action}): {sha[:8]} - {title}")
+                return sha
+            except (CommandError, OSError, ValueError) as e:
+                logger.error(f"Git commit ({action}) failed: {e}")
                 return None
+
+    def commit_create(self, note_id: UUID, title: str, path: Path | None = None) -> str | None:
+        """Commit a newly created note."""
+        return self._commit("create", note_id, title, path)
 
     def commit_update(self, note_id: UUID, title: str, path: Path | None = None) -> str | None:
-        """
-        Commit an updated note.
+        """Commit an update, accounting for a rename outside the store."""
+        return self._commit("update", note_id, title, path)
 
-        Args:
-            note_id: Note UUID
-            title: Note title
-            path: Explicit path to note file (optional)
-
-        Returns:
-            Commit SHA or None if git disabled
-        """
-        repo = self.repo
-        if repo is None:
-            return None
-
-        if path is not None:
-            rel_path = path.relative_to(self.base_dir)
-        else:
-            # Fallback for legacy
-            rel_path = Path("notes") / f"{note_id}.md"
-
-        with self._repo_lock:
-            try:
-                repo.index.add([str(rel_path)])
-                commit = repo.index.commit(f"Update note: {title}")
-                logger.info(f"Git commit (update): {commit.hexsha[:8]} - {title}")
-                return commit.hexsha
-            except GitCommandError as e:
-                logger.error(f"Git commit failed: {e}")
-                return None
+    def checkpoint(self, note_id: UUID, title: str, path: Path) -> str | None:
+        """Keep an imported or externally edited version before replacing it."""
+        return self._commit("update", note_id, title, path, skip_unchanged=True)
 
     def commit_delete(self, note_id: UUID, title: str, path: Path | None = None) -> str | None:
-        """
-        Commit a deleted note.
-
-        Args:
-            note_id: Note UUID
-            title: Note title
-            path: Explicit path to note file (optional)
-
-        Returns:
-            Commit SHA or None if git disabled
-        """
-        repo = self.repo
-        if repo is None:
-            return None
-
-        with self._repo_lock:
-            # Remove the path git ACTUALLY tracks for this note. The caller's
-            # path is only a hint: a concurrent rename can leave the filesystem
-            # store and git pointing at different paths (the store moves the file
-            # before the git move commits, possibly in another process), and
-            # git-rm of an untracked path fails silently, leaving the note's blob
-            # committed. The note's UUID is part of its filename, so resolve the
-            # tracked path by UUID and trust the hint only when it is tracked.
-            tracked_paths = {str(entry_path) for entry_path, _stage in repo.index.entries}
-            hint = str(path.relative_to(self.base_dir)) if path is not None else None
-            if hint is not None and hint in tracked_paths:
-                rel_path = hint
-            else:
-                # Match on the UUID parsed from each filename, not a substring of
-                # the whole path: a different note's slug or category could
-                # otherwise contain this UUID and be deleted by mistake.
-                rel_path = next(
-                    (
-                        p
-                        for p in tracked_paths
-                        if extract_uuid_from_filename(p.rsplit("/", 1)[-1]) == note_id
-                    ),
-                    hint or str(Path("notes") / f"{note_id}.md"),
-                )
-            try:
-                repo.index.remove([rel_path])
-                commit = repo.index.commit(f"Delete note: {title}")
-                logger.info(f"Git commit (delete): {commit.hexsha[:8]} - {title}")
-                return commit.hexsha
-            except GitCommandError as e:
-                logger.error(f"Git commit failed: {e}")
-                return None
+        """Remove the path Git actually tracks, even if the hint predates a move."""
+        return self._commit("delete", note_id, title, path)
 
     def commit_move(
         self,
@@ -281,112 +297,75 @@ __pycache__/
         new_path: Path,
         title: str,
     ) -> str | None:
-        """
-        Commit a note move/rename so ``git log --follow`` tracks it.
-
-        The callers (``NoteService.update`` and ``move_category``) move the file
-        on disk through ``NoteStore.update`` before committing, so the usual
-        case is staged directly: the new path is added and the old one dropped
-        from the index. Git stores no rename record either way; ``--follow``
-        detects the rename by content similarity. ``git mv`` only runs when the
-        old file is still on disk (a caller that has not moved it yet) or the
-        new one is missing, since on an already-moved file it can only fail on
-        its missing source.
-
-        Args:
-            old_path: Old path to note file
-            new_path: New path to note file
-            title: Note title (for commit message)
-
-        Returns:
-            Commit SHA or None if git disabled or the commit failed
-        """
-        repo = self.repo
-        if repo is None:
+        """Record a move already made by the store, or move a still-present source."""
+        if self.repo is None:
             return None
 
         try:
-            old_rel = old_path.relative_to(self.base_dir)
-            new_rel = new_path.relative_to(self.base_dir)
+            old_path.relative_to(self.base_dir)
+            new_path.relative_to(self.base_dir)
         except ValueError as e:
             logger.error(f"Path not relative to base_dir: {e}")
             return None
-
-        with self._repo_lock:
-            if old_path.exists() or not new_path.exists():
-                try:
-                    repo.git.mv(str(old_rel), str(new_rel))
-                    commit = repo.index.commit(f"Move note: {title}")
-                    logger.info(f"Git commit (move): {commit.hexsha[:8]} - {title}")
-                    return commit.hexsha
-                except GitCommandError as e:
-                    logger.warning(f"Git mv failed, using add: {e}")
-            else:
-                logger.debug(f"Note already moved on disk, staging rename: {old_rel} -> {new_rel}")
-
-            try:
-                repo.index.add([str(new_rel)])
-                tracked_paths = {str(entry_path) for entry_path, _stage in repo.index.entries}
-                if str(old_rel) in tracked_paths:
-                    repo.index.remove([str(old_rel)])
-                else:
-                    logger.debug(f"Old path not in the git index: {old_rel}")
-                commit = repo.index.commit(f"Move note: {title}")
-                logger.info(f"Git commit (move): {commit.hexsha[:8]} - {title}")
-                return commit.hexsha
-            except GitCommandError as e:
-                logger.error(f"Git commit (move) failed: {e}")
-                return None
+        try:
+            if not new_path.exists():
+                os.link(old_path, new_path)
+                old_path.unlink()
+            note_id = extract_uuid_from_filename(new_path.name) or read_parsed_note(new_path).id
+        except (OSError, ValueError, NoteTooLargeError) as e:
+            logger.error(f"Git move failed: {e}")
+            return None
+        return self._commit("move", note_id, title, new_path, old_path=old_path)
 
     @staticmethod
-    def _find_note_path_in_tree(commit: Commit, note_id: UUID) -> str | None:
-        """
-        Tree-wide UUID search: find a note's path within a commit tree.
+    def _matches(blob: object, note_id: UUID) -> TypeGuard[Blob]:
+        """Identify a note by its filename or, for hand-named files, its contents."""
+        if not isinstance(blob, Blob) or not S_ISREG(blob.mode):
+            return False
+        path = str(blob.path)
+        if not path.startswith("notes/") or not path.endswith(".md"):
+            return False
+        named = extract_uuid_from_filename(Path(path).name)
+        if named is not None:
+            return named == note_id
+        try:
+            check_note_size(path, blob.size)
+            return parse_note(blob.data_stream.read().decode("utf-8")).id == note_id
+        except (ValueError, NoteTooLargeError):
+            return False
 
-        Matches markdown files whose filename ends with the note UUID (the
-        canonical "{slug}-{uuid}.md" / legacy "{uuid}.md" layouts), so notes
-        that merely mention another note's UUID in their slug don't match.
-
-        Args:
-            commit: Commit whose tree to search
-            note_id: Note UUID
-
-        Returns:
-            Repo-relative path string, or None if not found
-        """
+    @staticmethod
+    def _find_note_path_in_tree(
+        commit: Commit, note_id: UUID, hint: str | None = None
+    ) -> str | None:
+        """A path hint may be stale or have been reused by a different note."""
+        if hint:
+            try:
+                if GitManager._matches(commit.tree / hint, note_id):
+                    return hint
+            except KeyError:
+                pass
         for item in commit.tree.traverse():
-            if isinstance(item, Blob):
-                item_path = str(item.path)
-                filename = item_path.rsplit("/", 1)[-1]
-                if extract_uuid_from_filename(filename) == note_id:
-                    return item_path
+            if GitManager._matches(item, note_id):
+                return str(item.path)
         return None
 
     def _find_last_known_path(self, note_id: UUID) -> str | None:
-        """
-        Find the most recent path a note existed at by walking history.
-
-        Used when the note no longer exists on disk (e.g. deleted notes) so
-        its history can still be located by the path it last had.
-
-        Args:
-            note_id: Note UUID
-
-        Returns:
-            Repo-relative path string, or None if the note never existed
-        """
+        """Look in the last change or, for a deletion, its first parent."""
         repo = self.repo
-        if repo is None:
+        history = self.get_history(note_id, limit=1)
+        if repo is None or not history:
             return None
 
         try:
-            for commit in repo.iter_commits():
-                item_path = self._find_note_path_in_tree(commit, note_id)
-                if item_path is not None:
-                    return item_path
+            commit = repo.commit(history[0].commit_sha)
+            path = self._find_note_path_in_tree(commit, note_id)
+            if path is None and commit.parents:
+                path = self._find_note_path_in_tree(commit.parents[0], note_id)
+            return path
         except Exception as e:
             logger.warning(f"Failed to search history for note {note_id}: {e}")
-        return None
+            return None
 
     def get_history(
         self, note_id: UUID, limit: int = 10, path: Path | None = None
@@ -394,118 +373,84 @@ __pycache__/
         """
         Get version history for a note.
 
-        Uses git log --follow to properly track history across renames.
+        Follow the UUID even when an edit and move change most of the content.
 
         Args:
             note_id: Note UUID
             limit: Max versions to return
-            path: Current path to note file (optional)
+            path: Accepted for compatibility; history follows the UUID, not a path.
 
         Returns:
             List of NoteVersion objects, newest first
         """
         repo = self.repo
-        if repo is None:
+        if repo is None or limit <= 0:
             return []
 
-        note_path = self._resolve_history_path(note_id, path)
-        if note_path is None:
-            return []
-
-        return self._git_log_versions(note_path, limit)
-
-    def _resolve_history_path(self, note_id: UUID, path: Path | None) -> str | None:
-        """
-        Resolve the repo-relative path to use for history lookups.
-
-        Args:
-            note_id: Note UUID
-            path: Current path to note file (optional)
-
-        Returns:
-            Repo-relative path string, or None if no path could be found
-        """
-        if path is not None:
-            try:
-                return str(path.relative_to(self.base_dir))
-            except ValueError:
-                return str(path)
-
-        # Path unknown (e.g. deleted note): search history for the path
-        # the note last existed at so its commits stay discoverable.
-        return self._find_last_known_path(note_id)
-
-    def _git_log_versions(self, note_path: str, limit: int) -> list[NoteVersion]:
-        """
-        Run git log --follow on a path and parse the output into versions.
-
-        Args:
-            note_path: Repo-relative path to the note file
-            limit: Max versions to return
-
-        Returns:
-            List of NoteVersion objects, newest first
-        """
         try:
-            # Use subprocess to call git log with --follow for proper rename tracking
-            # gitpython's iter_commits uses rev-list which doesn't support --follow
-            result = subprocess.run(
-                [
-                    "git", "log",
-                    "--follow",  # Track file across renames
-                    f"--max-count={limit}",
-                    "--format=%H|%ct|%s|%an",  # hash|timestamp|subject|author
-                    "--",
-                    note_path,
-                ],
-                cwd=str(self.base_dir),
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-
-            if result.returncode != 0:
-                logger.debug(f"git log failed: {result.stderr}")
-                return []
-
-            versions = []
-            for line in result.stdout.strip().split("\n"):
-                if not line:
-                    continue
-
-                parts = line.split("|", 3)
-                if len(parts) != 4:
-                    logger.debug(f"Unexpected git log output: {line}")
-                    continue
-
-                commit_sha, timestamp_str, message, author = parts
-                try:
-                    timestamp = datetime.fromtimestamp(int(timestamp_str), tz=UTC)
-                except (ValueError, OSError) as e:
-                    logger.debug(f"Invalid timestamp {timestamp_str}: {e}")
-                    continue
-
-                versions.append(
-                    NoteVersion(
-                        commit_sha=commit_sha,
-                        timestamp=timestamp,
-                        message=message.strip(),
-                        author=author,
-                    )
-                )
-
-            return versions
-
-        except subprocess.TimeoutExpired:
-            logger.warning("git log timed out")
-            return []
-        except FileNotFoundError:
-            logger.error("git command not found")
-            return []
+            return list(islice(self._git_log_versions(repo, note_id), limit))
         except Exception as e:
             logger.warning(f"Failed to get history: {e}")
             return []
+
+    @staticmethod
+    def _git_log_versions(repo: Repo, note_id: UUID) -> Iterator[NoteVersion]:
+        """Match both sides of each change, counting a move just once.
+
+        A suffix-only pathspec loses earlier hand-named versions. Git's
+        rename heuristic can also cross UUIDs when a filename is reused.
+        Read raw changes in pages from a fixed revision, without guessing
+        renames or scanning every note in every tree.
+        """
+        head = repo.head.commit.hexsha
+        skip, size = 0, 128
+        while True:
+            log = repo.git.log(
+                "--raw",
+                "--no-abbrev",
+                "--no-renames",
+                "--diff-merges=first-parent",
+                "--no-show-signature",
+                "-z",
+                "--format=%H%x00%ct%x00%s%x00%an",
+                f"--skip={skip}",
+                f"--max-count={size}",
+                head,
+                "--",
+                "notes/*.md",
+                kill_after_timeout=30,
+            )
+            fields = iter(log.split("\0"))
+            count = 0
+            sha = ""
+            for record in fields:
+                if not record:
+                    continue
+                if not record.lstrip("\n").startswith(":"):
+                    sha = record
+                    timestamp, message, author = next(fields), next(fields), next(fields)
+                    count += 1
+                    continue
+                path = next(fields)
+                if not sha:
+                    continue
+                before_mode, after_mode, before, after, _ = record.lstrip("\n:").split()
+                if any(
+                    GitManager._matches(Blob(repo, bytes.fromhex(oid), int(mode, 8), path), note_id)
+                    for mode, oid in ((after_mode, after), (before_mode, before))
+                    if mode != "000000"
+                ):
+                    yield NoteVersion(
+                        commit_sha=sha,
+                        timestamp=datetime.fromtimestamp(int(timestamp), tz=UTC),
+                        message=message.strip(),
+                        author=author,
+                    )
+                    sha = ""
+            if count < size:
+                return
+            skip += count
+            size *= 2
 
     def get_version_content(
         self,
@@ -530,40 +475,17 @@ __pycache__/
 
         try:
             commit = repo.commit(commit_sha)
-        except (BadName, GitCommandError, ValueError) as e:
-            # GitPython raises a bare ValueError for a syntactically valid hex
-            # SHA that resolves to no object, in addition to BadName for a
-            # malformed ref (mirrors is_note_deleted_at's handling).
-            logger.warning(f"Failed to get commit: {e}")
-            return None
-
-        # Try current path first
-        if path is not None:
-            try:
-                note_path = str(path.relative_to(self.base_dir))
-                blob = commit.tree / note_path
-                content: str = blob.data_stream.read().decode("utf-8")
-                return content
-            except (ValueError, KeyError):
-                pass
-
-        # Search for file by UUID pattern in commit tree
-        found_path = self._find_note_path_in_tree(commit, note_id)
-        if found_path is not None:
-            try:
-                blob = commit.tree / found_path
-                content = blob.data_stream.read().decode("utf-8")
-                return content
-            except Exception as e:
-                logger.debug(f"Failed to read content from {found_path}: {e}")
-
-        # Fallback: legacy path
-        note_path = f"notes/{note_id}.md"
-        try:
+            hint = None
+            if path is not None and path.is_relative_to(self.base_dir):
+                hint = str(path.relative_to(self.base_dir))
+            note_path = self._find_note_path_in_tree(commit, note_id, hint)
+            if note_path is None:
+                return None
             blob = commit.tree / note_path
-            content = blob.data_stream.read().decode("utf-8")
+            check_note_size(note_path, blob.size)
+            content: str = blob.data_stream.read().decode("utf-8")
             return content
-        except (KeyError, GitCommandError) as e:
+        except (BadName, KeyError, GitCommandError, ValueError, NoteTooLargeError) as e:
             logger.warning(f"Failed to get version content: {e}")
             return None
 
@@ -629,43 +551,59 @@ __pycache__/
             New commit SHA or None if failed
         """
         content = self.get_version_content(note_id, commit_sha, current_path)
-        if content is None:
+        if content is None or self.repo is None:
             return None
 
-        # Determine path to write to
-        if current_path is not None:
-            note_path = current_path
-        else:
-            # Note unknown to the store (e.g. deleted): restore to the path
-            # it last existed at so the layout stays consistent, falling back
-            # to the legacy flat path for notes that predate the nested layout.
-            last_known = self._find_last_known_path(note_id)
-            if last_known is not None:
-                note_path = self.base_dir / last_known
-            else:
-                note_path = self.base_dir / "notes" / f"{note_id}.md"
-
-        # Ensure parent directory exists
-        note_path.parent.mkdir(parents=True, exist_ok=True)
-
-        # Write the old content
-        note_path.write_text(content, encoding="utf-8")
-
-        # Commit the restoration
-        repo = self.repo
-        if repo is None:
+        store = NoteStore(self.base_dir)
+        try:
+            with file_lock(store._get_note_lock_path(note_id)):
+                # The caller's path can predate a move. Re-resolve under the
+                # same UUID lock used by create, update and delete.
+                try:
+                    path = store._current_path(note_id)
+                except NoteNotFoundError:
+                    last_known = self._find_last_known_path(note_id)
+                    if last_known is None:
+                        return None
+                    path = self.base_dir / last_known
+                store._validate_path(path)
+                return self._restore_file(store, path, note_id, title, commit_sha, content)
+        except (OSError, ValueError, NoteTooLargeError, PathTraversalError) as e:
+            logger.error(f"Cannot restore note {note_id}: {e}")
             return None
 
-        rel_path = note_path.relative_to(self.base_dir)
-
-        with self._repo_lock:
-            try:
-                repo.index.add([str(rel_path)])
-                commit = repo.index.commit(
-                    f"Restore note: {title}\n\nRestored from commit {commit_sha[:8]}"
-                )
-                logger.info(f"Git commit (restore): {commit.hexsha[:8]} - {title}")
-                return commit.hexsha
-            except GitCommandError as e:
-                logger.error(f"Git commit failed: {e}")
-                return None
+    def _restore_file(
+        self, store: NoteStore, path: Path, note_id: UUID, title: str, commit_sha: str, content: str
+    ) -> str | None:
+        """Validate both versions before publishing, and undo a failed restore."""
+        previous = None
+        if path.exists():
+            previous = read_note_bytes(path).decode("utf-8")
+        # The original flat-file Git API also accepts files without YAML.
+        legacy = path == store.notes_dir / f"{note_id}.md" and not (previous or "").startswith(
+            "---"
+        )
+        for text in (previous, content):
+            if text is not None and (not legacy or text.startswith("---")):
+                if parse_note(text).id != note_id:
+                    raise ValueError(f"Note ID mismatch in {path}")
+        if previous is not None and not self.checkpoint(note_id, title, path):
+            return None
+        path.parent.mkdir(parents=True, exist_ok=True)
+        store._validate_path(path)
+        if previous is not None and read_note_bytes(path) != previous.encode("utf-8"):
+            raise OSError(f"Note changed during restore: {path}")
+        atomic_write(path, content, replace=previous is not None, sync_dir=True)
+        message = f"{title}\n\nRestored from commit {commit_sha[:8]}"
+        sha = None
+        try:
+            sha = self._commit("restore", note_id, message, path)
+        finally:
+            if not sha and read_note_bytes(path) == content.encode("utf-8"):
+                if previous is None:
+                    path.unlink()
+                else:
+                    atomic_write(path, previous, sync_dir=True)
+        if sha:
+            store.uuid_index.add(note_id, path)
+        return sha

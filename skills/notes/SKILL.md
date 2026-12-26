@@ -24,6 +24,8 @@ notes index                           # after external edits
 ```
 
 - `NOTE` is a UUID or file path. Use `--` before words that are command names.
+- `notes QUERY --files -n 5` returns up to five distinct local files. Date bounds intersect: `--after` includes the date, `--before` excludes it.
+- `--dir DIR` selects a notes directory. Run `notes --dir DIR index` after editing its files outside the CLI.
 - With `--json`, lists are in `results` and failures in `error`.
 - `edit` replaces only what you supply. Metadata-only edits ignore stdin unless you pass `-F -`.
 - `rm NOTE...` deletes immediately. Run `notes <cmd> --help` for more.

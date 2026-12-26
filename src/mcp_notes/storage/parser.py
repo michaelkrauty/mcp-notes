@@ -10,6 +10,8 @@ from uuid import UUID
 import yaml
 
 from mcp_notes.constants import normalize_tag
+from mcp_notes.storage.fileops import read_note_text
+from mcp_notes.storage.slugify import extract_uuid_from_filename
 
 logger = logging.getLogger(__name__)
 
@@ -51,9 +53,31 @@ class ParsedNote:
 
 
 FRONTMATTER_PATTERN = re.compile(
-    r"^---\s*\n(.*?)\n---\s*\n",
+    r"^---[ \t]*\r?\n(.*?)\r?\n---[ \t]*\r?\n(?:\r?\n)?",
     re.DOTALL,
 )
+
+
+class _NoteLoader(yaml.SafeLoader):
+    """Reject duplicate fields rather than silently dropping the first value."""
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
+        keys: set[str] = set()
+        for key, _ in node.value:
+            if key.tag == "tag:yaml.org,2002:str":
+                if key.value in keys:
+                    raise ValueError(f"Invalid YAML frontmatter: duplicate key {key.value!r}")
+                keys.add(key.value)
+        return super().construct_mapping(node, deep=deep)
+
+
+def read_parsed_note(path: Path, expected_id: UUID | None = None) -> ParsedNote:
+    """Require the file, its filename (when canonical) and the lookup to agree."""
+    parsed = parse_note(read_note_text(path))
+    for claimed in (expected_id, extract_uuid_from_filename(path.name)):
+        if claimed is not None and claimed != parsed.id:
+            raise ValueError(f"Note ID mismatch in {path}: expected {claimed}, found {parsed.id}")
+    return parsed
 
 
 def parse_note(file_content: str) -> ParsedNote:  # noqa: PLR0912
@@ -82,7 +106,7 @@ def parse_note(file_content: str) -> ParsedNote:  # noqa: PLR0912
         raise FrontmatterTooLargeError(frontmatter_bytes)
 
     try:
-        frontmatter = yaml.safe_load(frontmatter_str)
+        frontmatter = yaml.load(frontmatter_str, Loader=_NoteLoader)
     except yaml.YAMLError as e:
         raise ValueError(f"Invalid YAML frontmatter: {e}") from e
 
@@ -148,7 +172,7 @@ def parse_note(file_content: str) -> ParsedNote:  # noqa: PLR0912
         created=created,
         modified=modified,
         raw_frontmatter=frontmatter,
-        body=body.strip(),
+        body=body,
     )
 
 
@@ -201,6 +225,8 @@ def serialize_note(
     links: list[UUID] | None = None,
     created: datetime | None = None,
     modified: datetime | None = None,
+    *,
+    extra_frontmatter: dict | None = None,
 ) -> str:
     """
     Serialize a note to markdown with YAML frontmatter.
@@ -217,6 +243,7 @@ def serialize_note(
         links: Optional list of linked UUIDs
         created: Creation timestamp (defaults to now)
         modified: Modification timestamp (defaults to now)
+        extra_frontmatter: Preserve user fields other than the ones managed here
 
     Returns:
         Complete note file content
@@ -243,13 +270,21 @@ def serialize_note(
     if links:
         frontmatter["links"] = [str(link) for link in links]
 
+    if extra_frontmatter:
+        for key, value in extra_frontmatter.items():
+            if key not in frontmatter and key not in {"tags", "links", "category"}:
+                frontmatter[key] = value
+
     # Serialize YAML
-    yaml_str = yaml.dump(
+    yaml_str = yaml.safe_dump(
         frontmatter,
         default_flow_style=False,
         allow_unicode=True,
         sort_keys=False,
     )
+    size = len(yaml_str.removesuffix("\n").encode("utf-8"))
+    if size > MAX_FRONTMATTER_SIZE:
+        raise FrontmatterTooLargeError(size)
 
     return f"---\n{yaml_str}---\n\n{body}"
 

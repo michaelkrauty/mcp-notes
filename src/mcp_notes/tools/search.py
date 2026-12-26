@@ -28,6 +28,7 @@ async def search_notes(
     after: str | None = None,
     before: str | None = None,
     similar_to: str | None = None,
+    files: bool = False,
 ) -> dict:
     """
     Search notes by meaning and keywords, or find notes similar to a given note.
@@ -42,6 +43,7 @@ async def search_notes(
         after: Created on or after this date (YYYY-MM-DD)
         before: Created before this date (YYYY-MM-DD)
         similar_to: Note UUID. Cannot be combined with query or filters
+        files: Return distinct local file paths instead of individual matches
     """
     return await _ops.search_notes(
         query=query,
@@ -51,6 +53,7 @@ async def search_notes(
         after=after,
         before=before,
         similar_to=similar_to,
+        files=files,
         deps=_deps(),
     )
 

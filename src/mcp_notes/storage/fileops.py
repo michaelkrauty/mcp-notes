@@ -9,7 +9,42 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+from mcp_notes.settings import settings
+
 logger = logging.getLogger(__name__)
+
+
+class NoteTooLargeError(Exception):
+    """Raised when a note exceeds the maximum allowed size."""
+
+    def __init__(self, path: Path | str, size_kb: int, max_kb: int):
+        self.path = path
+        self.size_kb = size_kb
+        self.max_kb = max_kb
+        super().__init__(
+            f"Note too large: {path} is {size_kb} KB (max {max_kb} KB). "
+            f"Increase NOTES_MAX_NOTE_SIZE_KB to allow larger notes."
+        )
+
+
+def check_note_size(path: Path | str, size: int) -> None:
+    """Apply the same byte limit to reads and the final serialized file."""
+    if size > settings.max_note_size_kb * 1024:
+        raise NoteTooLargeError(path, (size + 1023) // 1024, settings.max_note_size_kb)
+
+
+def read_note_bytes(path: Path) -> bytes:
+    """Bound reads on the open file, even when it grows after the size check."""
+    with path.open("rb") as f:
+        check_note_size(path, os.fstat(f.fileno()).st_size)
+        data = f.read(settings.max_note_size_kb * 1024 + 1)
+    check_note_size(path, len(data))
+    return data
+
+
+def read_note_text(path: Path) -> str:
+    """Read a bounded UTF-8 file with universal newline translation."""
+    return read_note_bytes(path).decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _fsync_directory(directory: Path) -> None:
@@ -30,7 +65,12 @@ def _fsync_directory(directory: Path) -> None:
 
 
 def atomic_write(
-    path: Path, content: str, encoding: str = "utf-8", *, sync_dir: bool = False
+    path: Path,
+    content: str,
+    encoding: str = "utf-8",
+    *,
+    sync_dir: bool = False,
+    replace: bool = True,
 ) -> None:
     """
     Atomically write content to a file using temp file + rename.
@@ -46,6 +86,7 @@ def atomic_write(
         encoding: Text encoding
         sync_dir: Also fsync the parent directory after the rename, so the
             new directory entry is durable and not only the file's data
+        replace: If false, publish only if the destination does not exist
     """
     # Create temp file in same directory (ensures same filesystem for atomic rename)
     fd, tmp_path = tempfile.mkstemp(dir=path.parent, suffix=".tmp", text=True)
@@ -54,8 +95,13 @@ def atomic_write(
             f.write(content)
             f.flush()
             os.fsync(f.fileno())  # Ensure data is written to disk
-        # Atomic rename (POSIX guarantees atomicity for same-filesystem rename)
-        os.replace(tmp_path, path)
+        if replace:
+            os.replace(tmp_path, path)
+        else:
+            # Unlike an existence check followed by rename, link cannot clobber
+            # a file another writer created while we were writing the temp file.
+            os.link(tmp_path, path)
+            os.unlink(tmp_path)
     except Exception as e:
         # Log the actual error before cleanup and re-raise
         logger.warning(f"Atomic write failed for {path}: {e}")

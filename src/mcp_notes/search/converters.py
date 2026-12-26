@@ -6,19 +6,27 @@ clean, testable functions.
 
 from uuid import UUID
 
+from pydantic import Field, ValidationError
 from vector_core import parse_payload_timestamps
 
+from mcp_notes.indexing.indexer import NOTES_ROOT_KEY
 from mcp_notes.models import NoteSummary, SearchResult
 from mcp_notes.settings import settings
 
 
-def _safe_parse_uuid(value: str | None) -> UUID | None:
+class NoteHit(SearchResult):
+    """Keep the indexed owner for local file lookup, not for display."""
+
+    notes_root: str | None = Field(exclude=True)
+
+
+def _safe_parse_uuid(value: object) -> UUID | None:
     """Safely parse a UUID string, returning None on failure."""
-    if not value:
+    if not isinstance(value, str):
         return None
     try:
         return UUID(value)
-    except (ValueError, TypeError):
+    except ValueError:
         return None
 
 
@@ -47,6 +55,8 @@ def convert_note_payload(
     # Chunk points store their text in `content`. A note's summary point keeps
     # its text only as the retained embedding input, so fall back to that.
     content = payload.get("content") or payload.get("embedding_text") or ""
+    if not isinstance(content, str):
+        return None
 
     summary = NoteSummary(
         id=note_id,
@@ -55,14 +65,15 @@ def convert_note_payload(
         category=payload.get("category"),
         created=created,
         modified=modified,
-        excerpt=content[: settings.excerpt_length] if content else "",
+        excerpt=content[: settings.excerpt_length],
     )
 
-    return SearchResult(
+    return NoteHit(
         note=summary,
         score=score,
         highlights=highlights or [],
         result_type=point_type,
+        notes_root=payload.get(NOTES_ROOT_KEY),
     )
 
 
@@ -191,12 +202,16 @@ def convert_payload(
     Returns:
         SearchResult or None if conversion fails
     """
+    for key in ("created", "modified"):
+        if payload.get(key) is not None and not isinstance(payload[key], str):
+            return None
     point_type = payload.get("type", "note")
-
-    if point_type == "glossary":
-        return convert_glossary_payload(payload, score, highlights)
-    elif point_type == "fact":
-        return convert_fact_payload(payload, score, highlights)
-    else:
-        # note or chunk
+    try:
+        if point_type == "glossary":
+            return convert_glossary_payload(payload, score, highlights)
+        if point_type == "fact":
+            return convert_fact_payload(payload, score, highlights)
         return convert_note_payload(payload, score, highlights)
+    except ValidationError:
+        # One malformed stored record must not discard the rest of the page.
+        return None

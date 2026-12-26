@@ -397,7 +397,7 @@ class TestNoteIndexerIndexAll:
         mock_storage.scroll_points.assert_awaited_once_with(
             indexer.collection_name,
             filter_conditions=[FieldCondition(key="type", match=MatchAny(any=["note", "chunk"]))],
-            payload_fields=["note_id", "embedding_fragment"],
+            payload_fields=["note_id", "notes_root", "embedding_fragment"],
             max_results=0,
         )
 
@@ -469,7 +469,7 @@ class TestNoteIndexerDeleteNoteIndex:
         """Deletes note points from index."""
         mock_store = MagicMock()
         mock_store.base_dir = Path("/home/user/notes")
-        mock_storage = AsyncMock()
+        mock_storage = mock_note_storage()
 
         indexer = NoteIndexer(
             note_store=mock_store,

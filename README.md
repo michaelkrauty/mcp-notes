@@ -17,7 +17,7 @@ Supports stateless MCP `2026-07-28` requests and legacy MCP clients from the sam
 Requires [vector-core](https://github.com/michaelkrauty/vector-core).
 
 ```bash
-pip install git+https://github.com/michaelkrauty/vector-core.git@v2.0.0
+pip install git+https://github.com/michaelkrauty/vector-core.git@v2.0.1
 pip install git+https://github.com/michaelkrauty/mcp-notes.git
 ```
 
@@ -37,7 +37,7 @@ notes new "Planning" -t work --content "Review the release checklist"
 notes "release checklist" -n 5 --json
 notes ls -t work --sort modified
 notes show NOTE_ID --links --history
-grep -n TODO $(notes ls -t work --files)
+notes ls -t work --files | while IFS= read -r file; do grep -nH TODO -- "$file"; done
 notes edit NOTE_ID -F draft.md
 notes status
 ```
@@ -58,7 +58,7 @@ Search is the default command. `notes meeting notes` and `notes search "meeting 
 | `notes facts verify [ID]` | Check fact sources. After reviewing a changed source, mark it as current with `--revalidate` and the fact's ID, or `--source-id ID` for every fact that cites it. |
 | `notes status`, `index [--force]` | Inspect health and embedding settings, or index changed notes, facts, and glossary entries. `--force` rebuilds the index. |
 
-`NOTE` is a UUID or the path of the note's own file, not of a copy. `search` and `ls` print both, or only the paths with `--files`. `ls` and `list` list whatever they follow, as in `notes facts ls`.
+`NOTE` is a UUID or the path of the note's own file, not of a copy. `search` and `ls` print both, or only the paths with `--files`. A search with `--files -n 5` looks for five distinct files in this notes directory, skipping missing files and repeated passages. `ls` and `list` list whatever they follow, as in `notes facts ls`.
 
 The CLI does not run the server's startup indexing task. Run `notes index` after editing files outside the CLI. For command examples and automation guidance, run `notes skill` or see [SKILL.md](skills/notes/SKILL.md). `notes skill --path` prints its installed location.
 
@@ -112,7 +112,7 @@ The server provides 18 tools and no resources.
 
 | Tool | Description |
 |------|-------------|
-| `search_notes` | Hybrid semantic and keyword search with filters, or similar notes with `similar_to` |
+| `search_notes` | Hybrid semantic and keyword search with filters, or similar notes with `similar_to`. Set `files=true` for distinct local paths. |
 | `list_notes` | List notes with tag and category filters |
 | `read_note` | Read a note by UUID, optionally with its links and git history |
 | `create_note` | Create a note with an auto-generated UUID |
@@ -171,7 +171,15 @@ sources: [{type: note, id: uuid, location: "paragraph 3"}]
 
 `NOTES_DIR` (default `~/notes`) is the base directory. Actual note files live in the `notes/` subdirectory within it. The base directory also contains `.index/`, `.git/`, and `.locks/`.
 
-Notes stored as `{slug}-{uuid}.md` organized by category subdirectories.
+New notes use `{slug}-{uuid}.md` under category subdirectories. Metadata edits preserve the Markdown body's whitespace and custom frontmatter values, though YAML formatting can change. With Git enabled, the store saves external edits before destructive changes. Its commits leave unrelated staged files alone. History follows the UUID through moves and rewrites, including hand-named files with readable frontmatter. Reusing a path for another note does not combine their histories.
+
+If Git fails after a note has been saved, the error identifies the saved note. Inspect that file before retrying a creation. Keep `.index/uuid_paths.json`: it also remembers which path owns an ID when copies disagree.
+
+Each resolved notes directory contributes its own keyword statistics to the shared vocabulary. **Upgrading from 3.0:** stop older writers and run `notes --dir DIR index` once for each notes directory before resuming edits. The first successful registration retires the old combined statistics. Other directories contribute again as you index them. No `--force` is needed.
+
+A symlink and its target now use the same default collection. If you used a symlink, the index command populates the collection for the resolved directory and leaves any old collection named for the link untouched. Moving a directory to a new path creates a different registration.
+
+This separates statistics, not access to a shared collection. Older points there without an owner are only attributed to a directory when it has a corresponding note. Use separate collections if search results must be isolated.
 
 ## Configuration
 
@@ -226,7 +234,7 @@ Update the vector-core embedding configuration and restart the client. The first
 
 Model, resolved dimension, deployment namespace, and input formatting are part of the embedding identity. Change the deployment namespace whenever an unchanged model alias points to different weights. Reads and writes use a fixed physical generation; an older client that has been superseded must restart before further operations. Stop legacy server versions before changing configuration because those versions do not participate in migration locking.
 
-The original collection is retained. Failed builds remain inactive, and retrying creates a fresh candidate. New records preserve complete embedding input. Retained inputs larger than the configured model capacity use independently searchable fragments rather than truncation or averaged vectors. Legacy records require sufficient retained text or readable original source; missing source and historically truncated payloads can prevent complete reconstruction and must be surfaced. When local source changes are detected, complete note/chunk groups are refreshed without changing unrelated record types. Their vocabulary contribution is reconciled by the next normal full indexing pass. Missing files or unavailable source directories never imply deletion during migration: complete retained groups survive, while legacy metadata-only summaries without a reconstructable body fail explicitly.
+The original collection is retained. Failed builds remain inactive, and compatible interrupted builds can resume. New records preserve complete embedding input. Retained inputs larger than the configured model capacity use independently searchable fragments rather than truncation or averaged vectors. Legacy records require sufficient retained text or readable original source; missing source and historically truncated payloads can prevent complete reconstruction and must be surfaced. When local source changes are detected, complete note/chunk groups are refreshed without changing unrelated record types. Their vocabulary contribution is reconciled by the next normal full indexing pass. Missing files or unavailable source directories never imply deletion during migration: complete retained groups survive, while legacy metadata-only summaries without a reconstructable body fail explicitly.
 
 Note-level semantic search ranks complete passage matches and returns distinct notes. Similar-note lookup compares all indexed source passages and uses the best passage-pair score, excluding the source note before retrieval. The short note summary is auxiliary; it does not limit body coverage. Chunk text retains exact body spans, including oversized paragraphs and header-only sections, and highlights use full retained searchable text. Limits include repeated metadata and model role formatting. Metadata that cannot fit as repeated context produces an explicit error rather than being silently shortened.
 
@@ -256,6 +264,10 @@ title:meeting notes
 # Combined
 project tag:active category:work after:2024-01-01
 ```
+
+## Tests
+
+`uv run pytest` uses a temporary home and ignores normal service settings. Full integration tests need `MCP_NOTES_TEST_QDRANT_URL` pointing to a disposable Qdrant instance and `MCP_NOTES_TEST_EMBEDDING_URL`. Set `MCP_NOTES_TEST_EMBEDDING_MODEL` if the endpoint requires a model. The tests create and delete collections and probe the model to determine its vector size.
 
 ## Dependencies
 
