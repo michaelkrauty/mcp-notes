@@ -3,7 +3,7 @@
 import asyncio
 import hashlib
 import logging
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
@@ -45,6 +45,7 @@ from vector_core.storage.embedding_migration import (
 from vector_core.storage.embedding_sources import stored_embedding_text
 from vector_core.storage.qdrant import sparse_indices
 
+from mcp_notes.facts import SourceIntegrityManager, SourceStatus, SourceType
 from mcp_notes.indexing.chunker import chunk_note, generate_note_summary
 from mcp_notes.models import IndexStatus
 from mcp_notes.settings import settings
@@ -59,6 +60,8 @@ NOTE_INDEX_VERSION = "complete-spans-v1"
 # Payload field naming the notes directory that wrote a note or chunk point.
 # Not part of the note hash or index policy, so adding it reindexes nothing.
 NOTES_ROOT_KEY = "notes_root"
+
+MAX_PARSE_ERROR_DETAILS = 20
 
 _NOTE_POINTS = FieldCondition(key="type", match=MatchAny(any=["note", "chunk"]))
 
@@ -105,6 +108,7 @@ class NoteIndexer:
         storage: QdrantStorage | None = None,
         embedder: EmbeddingClient | None = None,
         global_vocab: GlobalVocabulary | None = None,
+        get_integrity: Callable[[], SourceIntegrityManager] | None = None,
     ):
         """
         Initialize indexer.
@@ -114,11 +118,13 @@ class NoteIndexer:
             storage: QdrantStorage instance (created if not provided)
             embedder: EmbeddingClient instance (created if not provided)
             global_vocab: GlobalVocabulary instance (uses singleton if not provided)
+            get_integrity: Getter of the manager that is told about changed fact sources
         """
         self.note_store = note_store or NoteStore()
         self.storage = storage or QdrantStorage()
         self.embedder = embedder or EmbeddingClient.from_settings(settings)
         self._global_vocab = global_vocab  # Use singleton if None
+        self._get_integrity = get_integrity
         self._collection_name: str | None = None
         self._operation_generation: ContextVar[tuple[object, CollectionGeneration] | None] = (
             ContextVar("notes_collection_generation", default=None)
@@ -350,6 +356,9 @@ class NoteIndexer:
             tokens_per_doc.extend(note_tokens)
             notes_to_index.append((parsed, category, note_tokens))
 
+        parse_errors = self.note_store.get_parse_errors()
+        parse_error_details = [e.to_dict() for e in parse_errors[:MAX_PARSE_ERROR_DETAILS]]
+
         self._register_vocabulary(tokens_per_doc)
 
         if not force:
@@ -368,7 +377,11 @@ class NoteIndexer:
                 indexed_notes=total_notes,
                 last_indexed=datetime.now(UTC),
                 index_healthy=not pending and vanished_removed,
+                parse_errors=len(parse_errors),
+                parse_error_details=parse_error_details,
             )
+
+        await self._mark_edited_sources([parsed for parsed, _, _ in notes_to_index])
 
         finished, error = await self._index_changed_notes(
             notes_to_index, stored, replace=force, retry_timeout=retry_timeout
@@ -396,6 +409,8 @@ class NoteIndexer:
             last_indexed=datetime.now(UTC),
             index_healthy=index_healthy,
             error=error,
+            parse_errors=len(parse_errors),
+            parse_error_details=parse_error_details,
         )
 
     async def _index_changed_notes(
@@ -773,6 +788,9 @@ class NoteIndexer:
         parsed = parse_note(note.content)
         category = note.category  # Category from path
 
+        parsed.path = note.path
+        await self._mark_edited_sources([parsed])
+
         # Register the delta before _index_note vectorizes (invariant 1)
         added = self._note_token_sets(parsed)
         removed = await self._indexed_token_sets(note_id)
@@ -1078,6 +1096,12 @@ class NoteIndexer:
                 logger.error(f"Failed to remove deleted note {note_id} from the index: {e}")
         if vanished:
             logger.info(f"Removed {len(removed)}/{len(vanished)} deleted notes from the index")
+        if removed and self._get_integrity is not None:
+            try:
+                for note_id in removed:
+                    self._get_integrity().mark_note_deleted(UUID(note_id))
+            except Exception as e:
+                logger.warning(f"Could not mark the facts that cite deleted notes: {e}")
         await self._register_retained_notes(unparsed | (vanished - removed))
         return removed, removed == vanished
 
@@ -1179,6 +1203,73 @@ class NoteIndexer:
         except Exception as e:
             logger.warning(f"Could not mark indexed notes with their notes directory: {e}")
 
+    async def _mark_edited_sources(self, notes: list[ParsedNote]) -> None:
+        """Mark the facts that cite notes whose text changed since they were last indexed.
+
+        This finds edits made outside the tools, before their old hash is replaced.
+        A fact added or verified since the file changed is based on the new text.
+        A note that is back after its deletion needs a review as well.
+        """
+        if self._get_integrity is None or not notes:
+            return
+        try:
+            integrity = self._get_integrity()
+            by_id = {note.id: note for note in notes}
+            only = notes[0].id if len(notes) == 1 else None
+            # When each cited note was last known to support a fact, None if it was deleted
+            checked: dict[UUID, list[datetime | None]] = {}
+            for fact in integrity.fact_store.get_facts_by_source(SourceType.NOTE, only):
+                for source in fact.sources:
+                    if source.source_type != SourceType.NOTE or source.source_id not in by_id:
+                        continue
+                    if source.status == SourceStatus.DELETED:
+                        checked.setdefault(source.source_id, []).append(None)
+                    elif source.status == SourceStatus.ACTIVE:
+                        time = source.verified_at or fact.created
+                        checked.setdefault(source.source_id, []).append(time)
+            if not checked:
+                return
+            edited = await self._edited_note_ids([by_id[note_id] for note_id in checked])
+            for note_id, times in checked.items():
+                path = by_id[note_id].path
+                # Unlike mtime, ctime also shows when an older file was moved here.
+                changed = datetime.fromtimestamp(path.stat().st_ctime, UTC) if path else None
+                if None in times or (
+                    note_id in edited
+                    and any(changed is None or time < changed for time in times if time)
+                ):
+                    integrity.mark_note_modified(note_id)
+        except Exception as e:
+            logger.warning(f"Could not mark the facts that cite edited notes: {e}")
+
+    async def _edited_note_ids(self, notes: list[ParsedNote]) -> set[UUID]:
+        """The notes whose body is not the one that was indexed, whatever else changed."""
+        payloads = await self.storage.scroll_points(
+            self.collection_name,
+            filter_conditions=[
+                FieldCondition(key="type", match=MatchValue(value="note")),
+                FieldCondition(key="note_id", match=MatchAny(any=[str(note.id) for note in notes])),
+            ],
+            payload_fields=[
+                *("note_id", "title", "tags", "category", "note_hash", "index_policy"),
+                FRAGMENT_KEY,
+            ],
+            max_results=0,
+        )
+        stored = {p["note_id"]: p for p in payloads if not is_derived_fragment(p)}
+        edited = set()
+        for note in notes:
+            old = stored.get(str(note.id), {})
+            # The body is not stored as such. With the old metadata, it has the old hash.
+            if (
+                old.get("note_hash")
+                and str(old.get("index_policy")).startswith(f"{NOTE_INDEX_VERSION}:")
+                and old["note_hash"]
+                != self._note_hash(old["title"], note.body, old["tags"], old["category"])
+            ):
+                edited.add(note.id)
+        return edited
+
     async def _get_indexed_hashes(self) -> dict[str, str]:
         """Get map of note_id -> hash for indexed notes."""
         try:
@@ -1216,9 +1307,11 @@ class NoteIndexer:
 
     def _hash_note(self, parsed: ParsedNote, category: str | None) -> str:
         """Generate hash of note content including category from path."""
-        content = (
-            f"{NOTE_INDEX_VERSION}:{parsed.title}:{parsed.body}:{','.join(parsed.tags)}:{category}"
-        )
+        return self._note_hash(parsed.title, parsed.body, parsed.tags, category)
+
+    @staticmethod
+    def _note_hash(title: str, body: str, tags: list[str], category: str | None) -> str:
+        content = f"{NOTE_INDEX_VERSION}:{title}:{body}:{','.join(tags)}:{category}"
         return hashlib.sha256(content.encode()).hexdigest()[:16]
 
     @staticmethod

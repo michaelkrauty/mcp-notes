@@ -69,12 +69,10 @@ class SearchFilters:
 
 
 # Filters start a word. A substring of an identifier or URL is search text.
-TAG_PATTERN = re.compile(r"(?<!\S)tag:(\S+)")
-EXCLUDE_TAG_PATTERN = re.compile(r"(?<!\S)-tag:(\S+)")
-CATEGORY_PATTERN = re.compile(r"(?<!\S)category:(\S+)")
-# Up to the next space, so that a wrong date is reported instead of searched for
-DATE_PATTERN = re.compile(r"(?<!\S)(after|before):(\S*)")
-TITLE_PATTERN = re.compile(r"(?<!\S)title:(\S+)")
+# A date ends at the next space, so that a wrong one is reported instead of searched for.
+FILTER_PATTERN = re.compile(
+    r'(?<!\S)(?:(-?tag|category|title):(?:"([^"]+)"|(\S+))|(after|before):(\S*))'
+)
 
 
 def parse_search_query(query: str) -> SearchFilters:
@@ -89,6 +87,8 @@ def parse_search_query(query: str) -> SearchFilters:
     - before:YYYY-MM-DD - Created before date
     - title:text - Title contains text
 
+    Quotes hold a value with spaces together: title:"release plan"
+
     Example:
         "meeting notes about auth tag:work after:2024-01-01"
         -> query="meeting notes about auth", tags=["work"], after=2024-01-01
@@ -101,46 +101,31 @@ def parse_search_query(query: str) -> SearchFilters:
     """
     filters = SearchFilters()
 
-    # Extract tags (normalized to their stored form so filters match)
-    for match in TAG_PATTERN.finditer(query):
-        tag = normalize_tag(match.group(1))
-        if tag and tag not in filters.tags:
-            filters.tags.append(tag)
-    query = TAG_PATTERN.sub("", query)
-
-    # Extract excluded tags
-    for match in EXCLUDE_TAG_PATTERN.finditer(query):
-        tag = normalize_tag(match.group(1))
-        if tag and tag not in filters.exclude_tags:
-            filters.exclude_tags.append(tag)
-    query = EXCLUDE_TAG_PATTERN.sub("", query)
-
-    # Extract category
-    if cat_match := CATEGORY_PATTERN.search(query):
-        filters.set_category(cat_match.group(1))
-    query = CATEGORY_PATTERN.sub("", query)
-
-    # Extract after and before dates. A note has to match all of them
-    for match in DATE_PATTERN.finditer(query):
-        name, value = match.groups()
-        try:
-            date = datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=UTC)
-        except ValueError:
-            filters.invalid_dates.append(match.group(0))
-            continue
-        if name == "after":
-            filters.narrow_dates(after=date)
-        else:
-            filters.narrow_dates(before=date)
-    query = DATE_PATTERN.sub("", query)
-
-    # Extract title filter
-    if title_match := TITLE_PATTERN.search(query):
-        filters.title_contains = title_match.group(1).strip()
-    query = TITLE_PATTERN.sub("", query)
+    for match in FILTER_PATTERN.finditer(query):
+        name, quoted, word, bound, day = match.groups()
+        value = quoted or word
+        if bound:
+            # A note has to match all dates
+            try:
+                date = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=UTC)
+            except ValueError:
+                filters.invalid_dates.append(match.group(0))
+                continue
+            filters.narrow_dates(**{bound: date})
+        elif name == "tag":
+            filters.add_tags([value])
+        elif name == "-tag":
+            tag = normalize_tag(value)
+            if tag and tag not in filters.exclude_tags:
+                filters.exclude_tags.append(tag)
+        elif name == "category":
+            if filters.category is None:
+                filters.set_category(value)
+        elif filters.title_contains is None:
+            filters.title_contains = value.strip()
 
     # Clean up remaining query
-    filters.query = " ".join(query.split())
+    filters.query = " ".join(FILTER_PATTERN.sub("", query).split())
 
     return filters
 
@@ -149,8 +134,8 @@ def filters_to_qdrant(filters: SearchFilters) -> "list[Condition]":
     """
     Convert SearchFilters to Qdrant filter conditions.
 
-    The title filter is missing, because Qdrant only matches parts of a text
-    in the same case.
+    The title and category filters are missing, because Qdrant only matches
+    parts of a text in the same case, and no prefix of a category.
 
     Args:
         filters: Parsed search filters
@@ -178,10 +163,6 @@ def filters_to_qdrant(filters: SearchFilters) -> "list[Condition]":
     if filters.exclude_tags:
         excluded = FieldCondition(key="tags", match=MatchAny(any=filters.exclude_tags))
         conditions.append(Filter(must_not=[excluded]))
-
-    # Category filter (exact match; prefix matching is done in list_notes)
-    if filters.category:
-        conditions.append(FieldCondition(key="category", match=MatchValue(value=filters.category)))
 
     if filters.after or filters.before:
         created = DatetimeRange(gte=filters.after, lt=filters.before)

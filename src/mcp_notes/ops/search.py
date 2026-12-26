@@ -19,7 +19,7 @@ from vector_core import validate_limit
 from vector_core.cli_utils import make_list_envelope
 from vector_core.errors import ErrorCode, error_response
 
-from mcp_notes.constants import normalize_tag
+from mcp_notes.constants import in_category, normalize_tag
 from mcp_notes.ops._deps import DEFAULT_DEPS, Deps
 from mcp_notes.settings import settings
 from mcp_notes.storage.fileops import NoteTooLargeError
@@ -181,16 +181,10 @@ async def list_notes(
 
     # Filter by category (exact match or child categories), normalized to the
     # stored slug form so a caller passing "Work"/"Finance" matches the stored
-    # "work"/"finance" instead of silently returning nothing. "work" matches
-    # "work" and "work/projects" but NOT "work-related".
+    # "work"/"finance" instead of silently returning nothing.
     category_norm = slugify_category_path(category) if category else None
     if category_norm:
-        summaries = [
-            s
-            for s in summaries
-            if s.category
-            and (s.category == category_norm or s.category.startswith(category_norm + "/"))
-        ]
+        summaries = [s for s in summaries if in_category(s.category, category_norm)]
 
     # Sort
     if sort_by == "modified":

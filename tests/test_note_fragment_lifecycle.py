@@ -383,7 +383,7 @@ async def test_explicit_note_index_deletion_still_removes_complete_group(notes_i
 async def test_note_summary_results_carry_an_excerpt(tmp_path, monkeypatch, query):
     # A note's summary point retains its text as the embedding input rather
     # than under `content`, so the excerpt has to come from there too, for
-    # hybrid hits and filter-only listings alike.
+    # filter-only listings. A hybrid hit shows the passage instead.
     monkeypatch.setattr(vector_settings, "collection_name", None)
     monkeypatch.setattr(vector_settings, "cache_dir", tmp_path / "cache")
     store = NoteStore(tmp_path / "source")
@@ -399,10 +399,10 @@ async def test_note_summary_results_carry_an_excerpt(tmp_path, monkeypatch, quer
 
         results = await engine.search(query, tags=["excerpt"])
 
-        summaries = [result for result in results if result.result_type == "note"]
-        assert [result.note.id for result in summaries] == [note.id]
-        assert summaries[0].note.excerpt.startswith("Summary title")
-        assert "SUMMARY_MARKER" in summaries[0].note.excerpt
+        kind = "chunk" if query else "note"
+        assert [(hit.note.id, hit.result_type) for hit in results] == [(note.id, kind)]
+        assert "Summary title" in results[0].note.excerpt
+        assert "SUMMARY_MARKER" in results[0].note.excerpt
     finally:
         await storage.close()
         await embedder.close()

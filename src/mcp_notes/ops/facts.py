@@ -115,7 +115,7 @@ def _check_date(value: object, field: str) -> date | None:
     raise ValueError(f"Invalid {field} date format: {value}. Use YYYY-MM-DD")
 
 
-def _check_source(row: Mapping[str, Any]) -> FactSource | None:
+def _check_source(row: Mapping[str, Any], deps: Deps) -> FactSource | None:
     """Build the source of a fact, or raise ValueError."""
     source_type = row.get("source_type")
     if not source_type:
@@ -138,6 +138,12 @@ def _check_source(row: Mapping[str, Any]) -> FactSource | None:
         source_uuid = UUID(source_id) if source_id else None
     except (AttributeError, TypeError, ValueError):
         raise ValueError(f"Invalid source_id UUID: {source_id}") from None
+    if kind == SourceType.NOTE and source_uuid:
+        store = deps.get_store()
+        if store.locate(source_uuid) is None:
+            store.uuid_index.rebuild()  # It can be a new file that nothing has read yet.
+            if store.locate(source_uuid) is None:
+                raise ValueError(f"No source note {source_uuid} in {store.notes_dir}")
     return FactSource(
         source_type=kind,
         source_id=source_uuid,
@@ -147,7 +153,7 @@ def _check_source(row: Mapping[str, Any]) -> FactSource | None:
     )
 
 
-def _check_fact(row: Mapping[str, Any]) -> dict[str, Any]:
+def _check_fact(row: Mapping[str, Any], deps: Deps) -> dict[str, Any]:
     """Return the FactStore.create() arguments for one fact, or raise ValueError."""
     if not isinstance(row, Mapping):
         raise ValueError("A fact must be an object")
@@ -171,7 +177,7 @@ def _check_fact(row: Mapping[str, Any]) -> dict[str, Any]:
         "confidence": _check_confidence(row.get("confidence", 1.0)),
         "valid_from": valid_from,
         "valid_to": valid_to,
-        "source": _check_source(row),
+        "source": _check_source(row, deps),
     }
 
 
@@ -231,7 +237,8 @@ async def add_fact(
                 "source_path": source_path,
                 "source_hash": source_hash,
                 "source_location": source_location,
-            }
+            },
+            deps,
         )
     except ValueError as e:
         return error_response(ErrorCode.INVALID_INPUT, str(e))
@@ -262,7 +269,7 @@ async def add_facts_batch(facts: list[dict], *, deps: Deps = DEFAULT_DEPS) -> di
     added = []
     for index, row in enumerate(facts):
         try:
-            fields = _check_fact(row)
+            fields = _check_fact(row, deps)
         except ValueError as e:
             errors.append({"index": index, "error": str(e)})
             continue

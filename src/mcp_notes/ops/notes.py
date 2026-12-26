@@ -26,7 +26,9 @@ from mcp_notes.ops.links import get_note_links
 from mcp_notes.ops.versioning import get_note_history
 from mcp_notes.services.note_service import save_update
 from mcp_notes.settings import settings
+from mcp_notes.storage.fileops import NoteTooLargeError
 from mcp_notes.storage.filesystem import NoteNotFoundError, NoteStore
+from mcp_notes.storage.parser import read_parsed_note
 
 logger = logging.getLogger(__name__)
 
@@ -246,14 +248,28 @@ def _resolve(targets: list[str], deps: Deps) -> list[str] | dict:
         if here is None and os.path.lexists(target):
             # No other file may take the place of the one that is named, least of all
             # the original of a copy that is to be deleted.
-            return error_response(
-                ErrorCode.INVALID_INPUT, f"Not a note in {store.notes_dir}: {target}"
-            )
+            return _not_a_note(Path(target), store)
         # A relative path can also start in the notes directory or in its parent.
-        there = {store.id_at(root / target) for root in (store.notes_dir, store.base_dir)}
-        found = {note_id for note_id in (here, *there) if note_id is not None}
+        paths = [root / target for root in (store.notes_dir, store.base_dir)]
+        found = {note_id for note_id in (here, *map(store.id_at, paths)) if note_id is not None}
+        if not found and (rejected := next(filter(os.path.lexists, paths), None)):
+            return _not_a_note(rejected, store)
         if len(found) != 1:
             problem = "Ambiguous path" if found else "Not a note UUID or the path of a note"
             return error_response(ErrorCode.INVALID_INPUT, f"{problem}: {target}")
         note_ids[str(found.pop())] = None
     return list(note_ids)
+
+
+def _not_a_note(path: Path, store: NoteStore) -> dict:
+    """Say why an existing file is no note of this store."""
+    reason = ""
+    if path.is_file() and path.resolve().is_relative_to(store.notes_dir.resolve()):
+        try:
+            note_id = read_parsed_note(path).id
+            reason = f" (its ID belongs to {store.get_note_path(note_id)})"
+        except (NoteTooLargeError, ValueError) as e:
+            reason = f" ({e})"
+    return error_response(
+        ErrorCode.INVALID_INPUT, f"Not a note in {store.notes_dir}: {path}{reason}"
+    )

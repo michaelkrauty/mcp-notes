@@ -68,10 +68,7 @@ class TestParseSearchQuery:
         ``category:Work`` filter matches the stored ``work`` instead of
         silently matching nothing (sibling of tag normalization)."""
         assert parse_search_query("notes category:Work").category == "work"
-        assert (
-            parse_search_query("notes category:Work/ProjectX").category
-            == "work/projectx"
-        )
+        assert parse_search_query("notes category:Work/ProjectX").category == "work/projectx"
 
     def test_after_date(self):
         """Query with after date filter."""
@@ -108,6 +105,17 @@ class TestParseSearchQuery:
 
         assert result.query == "notes"
         assert result.title_contains == "meeting"
+
+    @pytest.mark.parametrize("position", ["{} notes", "notes {}", "more {} notes"])
+    def test_quoted_values(self, position):
+        """Quotes hold a value together, even one that looks like a filter."""
+        found = parse_search_query(position.format('title:"Release tag:x plan"'))
+        assert (found.title_contains, found.tags) == ("Release tag:x plan", [])
+        assert "Release" not in found.query and '"' not in found.query
+        assert parse_search_query(position.format('tag:"My Tag"')).tags == ["my-tag"]
+        assert parse_search_query(position.format('-tag:"My Tag"')).exclude_tags == ["my-tag"]
+        found = parse_search_query(position.format('category:"My Work/Sub"'))
+        assert found.category == "my-work/sub"
 
     def test_all_filters_combined(self):
         """Query with multiple different filters."""
@@ -184,13 +192,8 @@ class TestFiltersToQdrant:
         assert len(conditions) == 2
 
     def test_category_filter(self):
-        """Category filter produces Qdrant condition."""
-        filters = SearchFilters(category="projects/mcp")
-
-        conditions = filters_to_qdrant(filters)
-
-        assert len(conditions) == 1
-        assert conditions[0].key == "category"
+        """The search engine adds the category, as it depends on which children exist."""
+        assert filters_to_qdrant(SearchFilters(category="projects/mcp")) == []
 
     def test_empty_filters(self):
         """Empty filters produce no conditions."""
@@ -300,4 +303,3 @@ class TestParseSearchQueryInvalidValues:
         assert result.invalid_dates == ["after:2024-99-01"]
         assert result.before is not None
         assert result.before.day == 15
-

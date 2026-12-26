@@ -392,7 +392,8 @@ async def test_fact_modes(temp_fact_store):
 
 
 async def test_sources_are_verified_and_revalidated(temp_fact_store, monkeypatch):
-    source = {"source_type": "note", "source_id": NOTE_ID}
+    note_id = str(singletons_module.get_store().create("Source", "A knows B").id)
+    source = {"source_type": "note", "source_id": note_id}
     fact = await add_fact("A", "knows", "B", **source)
     other = await add_fact("B", "knows", "C", **source)
     manager = SourceIntegrityManager(fact_store=temp_fact_store)
@@ -402,7 +403,7 @@ async def test_sources_are_verified_and_revalidated(temp_fact_store, monkeypatch
         return {fact["id"] for fact in (await facts_mod.verify_facts(**options))["results"]}
 
     assert await stale() == set()
-    manager.mark_note_modified(UUID(NOTE_ID))
+    manager.mark_note_modified(UUID(note_id))
     report = await facts_mod.verify_facts(limit=1)
     assert report["statistics"]["needs_attention"] == 2
     assert (len(report["results"]), report["truncated"]) == (1, True)
@@ -416,7 +417,7 @@ async def test_sources_are_verified_and_revalidated(temp_fact_store, monkeypatch
     assert await revalidate_fact_sources(fact_id=fact["id"]) == {"revalidated_count": 1}
     assert await stale() == {other["id"]}
     assert temp_fact_store.read(UUID(fact["id"])).modified > before
-    assert await revalidate_fact_sources(source_id=NOTE_ID, source_type="note") == {
+    assert await revalidate_fact_sources(source_id=note_id, source_type="note") == {
         "revalidated_count": 2
     }
     assert await stale() == set()

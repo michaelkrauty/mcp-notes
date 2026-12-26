@@ -5,7 +5,6 @@ import logging
 import re
 from collections.abc import Callable, Iterable, Sequence
 from datetime import datetime
-from itertools import islice
 from typing import Any, Literal, cast
 from uuid import UUID
 
@@ -38,6 +37,7 @@ from vector_core.storage.embedding_migration import active_embedding_collection
 from vector_core.storage.hybrid import HybridSearcher
 from vector_core.storage.hybrid import SearchResult as HybridResult
 
+from mcp_notes.constants import in_category
 from mcp_notes.indexing.indexer import (
     NOTES_ROOT_KEY,
     NoteIndexer,
@@ -247,12 +247,14 @@ class NoteSearchEngine:
         point_list, degraded = await self._query_hits(
             collection, filters.query, qdrant_filters, fetch_limit, group_by, readiness_error
         )
-        valid = (
+        valid = [
             point
             for point in point_list
             if convert_payload(point.payload or {}, point.score or 0.0) is not None
-        )
-        winners = list(islice(valid, limit))
+        ]
+        if not rollup_notes:
+            valid = self._replace_summaries(valid)
+        winners = valid[:limit]
         display_payloads = await self._entity_display_payloads(collection, winners)
 
         results = SearchResults()
@@ -283,22 +285,59 @@ class NoteSearchEngine:
         below them.
         """
         conditions = filters_to_qdrant(filters)
-        if title := (filters.title_contains or "").casefold():
+        title = (filters.title_contains or "").casefold()
+        if title or filters.category:
             summaries = self.storage.scroll_records(
                 collection,
                 [*conditions, FieldCondition(key="type", match=MatchValue(value="note"))],
-                payload_fields=["note_id", "title"],
+                payload_fields=["note_id", "title", "category"],
             )
-            found = set()
+            found: set[str] = set()
+            categories: set[str] = set()
             async for record in summaries:
                 payload = record.payload or {}
                 note_id, text = payload.get("note_id"), payload.get("title")
-                if isinstance(note_id, str) and isinstance(text, str) and title in text.casefold():
+                if not isinstance(note_id, str) or not isinstance(text, str):
+                    continue
+                category = payload.get("category")
+                if title in text.casefold() and (
+                    not filters.category or in_category(category, filters.category)
+                ):
                     found.add(note_id)
+                    categories.add(category or "")
             if not found:
                 return None
-            conditions.append(FieldCondition(key="note_id", match=MatchAny(any=sorted(found))))
+            if filters.category:
+                below = MatchAny(any=sorted(categories))
+                conditions.append(FieldCondition(key="category", match=below))
+            if title:
+                conditions.append(FieldCondition(key="note_id", match=MatchAny(any=sorted(found))))
         return conditions
+
+    @staticmethod
+    def _replace_summaries(
+        hits: list[ScoredPoint | HybridResult],
+    ) -> list[ScoredPoint | HybridResult]:
+        """Show the best passage of a note in place of its summary, if any passage matches.
+
+        A summary only repeats the title and the opening, which the passages hold too.
+        """
+        passages: dict[str, ScoredPoint | HybridResult] = {}
+        for hit in hits:
+            if (hit.payload or {}).get("type") == "chunk":
+                passages.setdefault((hit.payload or {})["note_id"], hit)
+        shown: dict[int | str | UUID, ScoredPoint | HybridResult] = {}
+        for hit in hits:
+            payload = hit.payload or {}
+            passage = passages.get(payload["note_id"]) if payload.get("type") == "note" else None
+            if passage is None:
+                shown.setdefault(hit.id, hit)
+            elif passage.id not in shown:
+                # It takes the rank of the summary, and so its score.
+                shown[passage.id] = HybridResult(
+                    id=cast(int | str, passage.id), score=hit.score, payload=passage.payload or {}
+                )
+        return list(shown.values())
 
     @staticmethod
     def _semantic_type_filters(mode: str, type_filter: str | None) -> list[Condition]:

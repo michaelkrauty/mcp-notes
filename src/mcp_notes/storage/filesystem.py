@@ -113,6 +113,9 @@ class NoteParseError:
         self.error_type = type(error).__name__
         self.message = str(error)
 
+    def to_dict(self) -> dict[str, str]:
+        return {"path": str(self.path), "error_type": self.error_type, "message": self.message}
+
     def __repr__(self) -> str:
         return f"NoteParseError(path={self.path}, error={self.error_type}: {self.message})"
 

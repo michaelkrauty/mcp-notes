@@ -34,12 +34,13 @@ async def search_notes(
     Search notes by meaning and keywords, or find notes similar to a given note.
 
     The query also accepts tag:, -tag: (exclude), category:, title:, after: and before:.
+    Quote a value with spaces, as in title:"release plan".
 
     Args:
         query: Search text with optional filters
         limit: Max results (default 10)
         tags: Additional tag filters
-        category: Additional category filter
+        category: Additional category filter, including its children
         after: Created on or after this date (YYYY-MM-DD)
         before: Created before this date (YYYY-MM-DD)
         similar_to: Note UUID. Cannot be combined with query or filters

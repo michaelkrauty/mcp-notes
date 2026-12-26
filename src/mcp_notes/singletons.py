@@ -105,7 +105,7 @@ async def get_indexer() -> NoteIndexer:
     async def _create_indexer() -> NoteIndexer:
         from mcp_notes.indexing.indexer import NoteIndexer
 
-        indexer = NoteIndexer(note_store=get_store())
+        indexer = NoteIndexer(note_store=get_store(), get_integrity=get_integrity_manager)
         await indexer._ensure_global_vocab()
         return indexer
 
