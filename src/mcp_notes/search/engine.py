@@ -288,21 +288,22 @@ class NoteSearchEngine:
         conditions = filters_to_qdrant(replace(filters, category=None))
         title = (filters.title_contains or "").casefold()
         if title or filters.category:
-            summaries = self.storage.scroll_records(
+            # Passages have the category too, and may be all that is left of a note.
+            only = FieldCondition(key="type", match=MatchValue(value="note"))
+            records = self.storage.scroll_records(
                 collection,
-                [*conditions, FieldCondition(key="type", match=MatchValue(value="note"))],
+                [*conditions, only] if title else conditions,
                 payload_fields=["note_id", "title", "category"],
             )
             found: set[str] = set()
             categories: set[str] = set()
-            async for record in summaries:
+            async for record in records:
                 payload = record.payload or {}
-                note_id, text = payload.get("note_id"), payload.get("title")
-                if not isinstance(note_id, str) or not isinstance(text, str):
-                    continue
-                category = payload.get("category")
-                if title in text.casefold() and (
-                    not filters.category or in_category(category, filters.category)
+                note_id, category = payload.get("note_id"), payload.get("category")
+                if (
+                    isinstance(note_id, str)
+                    and title in str(payload.get("title") or "").casefold()
+                    and (not filters.category or in_category(category, filters.category))
                 ):
                     found.add(note_id)
                     categories.add(category or "")

@@ -204,15 +204,15 @@ async def index_facts(facts: "list[Fact]", deps: Deps) -> bool:
     return complete
 
 
-async def _index_new_sources(facts: "list[Fact]", deps: Deps) -> None:
-    """Index the cited notes that never were, or a later edit or deletion would go unnoticed."""
+async def _index_sources(facts: "list[Fact]", deps: Deps) -> None:
+    """Index the cited notes as they are now, so that later edits and deletions are noticed."""
     sources = [source for fact in facts for source in fact.sources]
     for note_id in {s.source_id for s in sources if s.source_type == SourceType.NOTE}:
         if note_id is None:
             continue
         try:
             indexer = await deps.mutation_indexer()
-            await indexer.index_new_note(note_id, retry_timeout=settings.interactive_retry_timeout)
+            await indexer.index_source(note_id, retry_timeout=settings.interactive_retry_timeout)
         except Exception as e:
             logger.warning(f"Failed to index source note {note_id}: {e}")
             if is_outage(e):
@@ -271,7 +271,7 @@ async def add_fact(
             f"Fact already exists with same subject/predicate/object (id={e.existing_id})",
         )
     await index_facts([fact], deps)
-    await _index_new_sources([fact], deps)
+    await _index_sources([fact], deps)
     return fact.to_dict()
 
 
@@ -306,7 +306,7 @@ async def add_facts_batch(facts: list[dict], *, deps: Deps = DEFAULT_DEPS) -> di
         reasons = "; ".join(f"row {e['index']}: {e['error']}" for e in errors)
         return error_response(ErrorCode.INVALID_INPUT, reasons, details={"errors": errors})
     await index_facts(added, deps)
-    await _index_new_sources(added, deps)
+    await _index_sources(added, deps)
     return {
         "added": len(added),
         "duplicates": len(results) - len(added),

@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
+from qdrant_client import models
 from vector_core.storage.qdrant import QdrantConnectionError
 
 from mcp_notes import cli
@@ -85,6 +86,25 @@ async def test_only_facts_older_than_the_edit_are_marked():
     assert await statuses() == {"active": 1, "modified": 1}
     (stale,) = (await verify_facts())["results"]
     assert stale["object"] == "Alpha"
+
+
+async def test_fact_added_after_the_edit_survives_a_metadata_change():
+    note_id, path = await cited_note()
+    replace(path, "Alpha", "Beta")
+    await add_fact("Project", "uses", "Beta", source_type="note", source_id=note_id)
+    await update_note(note_id, title="New title")
+    await index_notes()
+    (stale,) = (await verify_facts())["results"]
+    assert stale["object"] == "Alpha"
+
+
+async def test_category_search_finds_passages_without_a_summary(offline_collection):
+    await create_note(title="Source", content="Project uses Alpha", category="work/tools")
+    only = models.FieldCondition(key="type", match=models.MatchValue(value="note"))
+    for collection in (await offline_collection.get_collections()).collections:
+        await offline_collection.delete(collection.name, models.Filter(must=[only]))
+    assert (await search_notes("Alpha category:work"))["results"]
+    assert not (await search_notes("Alpha category:home"))["results"]
 
 
 @pytest.mark.parametrize("batch", [False, True])

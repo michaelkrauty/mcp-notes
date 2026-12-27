@@ -768,8 +768,11 @@ class NoteIndexer:
         async with self.collection_operation():
             await self._index_one_note(note_id, retry_timeout=retry_timeout)
 
-    async def index_new_note(self, note_id: UUID, *, retry_timeout: float | None = None) -> None:
-        """Index one note, unless it is indexed already, even if in an earlier version."""
+    async def index_source(self, note_id: UUID, *, retry_timeout: float | None = None) -> None:
+        """Index a note that a new fact cites, unless its current text is indexed already.
+
+        Later edits are found by comparing with this version.
+        """
         async with self.collection_operation():
             payloads = await self.storage.scroll_points(
                 self.collection_name,
@@ -779,7 +782,10 @@ class NoteIndexer:
                 ],
                 payload_fields=["note_hash"],
             )
-            if not any(payload.get("note_hash") for payload in payloads):
+            indexed = any(payload.get("note_hash") for payload in payloads)
+            if not indexed or await self._edited_note_ids(
+                [parse_note(self.note_store.read(note_id).content)]
+            ):
                 await self._index_one_note(note_id, retry_timeout=retry_timeout)
 
     async def _index_one_note(self, note_id: UUID, *, retry_timeout: float | None = None) -> None:
