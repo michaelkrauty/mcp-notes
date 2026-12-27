@@ -1,6 +1,7 @@
 """Link resolution for [[uuid]] syntax."""
 
 import logging
+from collections.abc import Iterable, Iterator
 from uuid import UUID
 
 from mcp_notes.models import BrokenLink, NoteLinks, NoteSummary
@@ -11,7 +12,7 @@ from mcp_notes.storage.filesystem import (
     PathTraversalError,
     summarize,
 )
-from mcp_notes.storage.parser import ParsedNote, extract_inline_links, parse_note
+from mcp_notes.storage.parser import extract_inline_links, parse_note
 
 logger = logging.getLogger(__name__)
 
@@ -122,61 +123,37 @@ class LinkResolver:
 
         return backlinks
 
-    def get_all_broken_links(self) -> list[BrokenLink]:
-        """
-        Find all broken links across all notes.
-
-        Returns:
-            List of BrokenLink objects
-        """
-        broken_links = []
-
-        for parsed, _category in self.note_store.iter_all():
-            # Collect all outgoing links
-            outgoing_ids = set(parsed.links)
-            inline_links = extract_inline_links(parsed.body)
-            outgoing_ids.update(inline_links)
-
-            # Check each link
-            for target_id in outgoing_ids:
-                if not self.note_store.exists(target_id):
-                    broken_links.append(
-                        BrokenLink(
-                            source_note_id=parsed.id,
-                            source_note_title=parsed.title,
-                            broken_target_id=target_id,
-                        )
-                    )
-
-        return broken_links
-
-    def get_orphan_notes(self) -> list[NoteSummary]:
-        """
-        Find notes with no incoming links.
-
-        Uses single-pass iteration to avoid N+1 query pattern.
-
-        Returns:
-            List of orphan note summaries
-        """
-        # Build set of all linked-to note IDs and collect all notes in one pass
-        linked_to: set[UUID] = set()
-        all_parsed: list[tuple[ParsedNote, str | None]] = []
-
+    def _outgoing(self) -> Iterator[tuple[NoteSummary, set[UUID]]]:
         for parsed, category in self.note_store.iter_all():
-            all_parsed.append((parsed, category))
-            # A note's links to itself are not incoming links, so exclude its
-            # own id before recording the targets (mirrors _find_backlinks,
-            # which skips parsed.id == note_id).
-            outgoing = set(parsed.links) | set(extract_inline_links(parsed.body))
-            outgoing.discard(parsed.id)
-            linked_to.update(outgoing)
+            targets = set(parsed.links)
+            targets.update(extract_inline_links(parsed.body))
+            yield summarize(parsed, category), targets
 
-        # Find notes not in linked_to set using already-parsed data
-        orphans = [
-            summarize(parsed, category)
-            for parsed, category in all_parsed
-            if parsed.id not in linked_to
+    def _broken(self, notes: Iterable[tuple[NoteSummary, set[UUID]]]) -> list[BrokenLink]:
+        return [
+            BrokenLink(
+                source_note_id=note.id, source_note_title=note.title, broken_target_id=target
+            )
+            for note, targets in notes
+            for target in targets
+            if not self.note_store.exists(target)
         ]
 
-        return orphans
+    @staticmethod
+    def _orphans(notes: list[tuple[NoteSummary, set[UUID]]]) -> list[NoteSummary]:
+        # As with backlinks, a reference to oneself is not an incoming link.
+        linked = {target for note, targets in notes for target in targets if target != note.id}
+        return [note for note, _ in notes if note.id not in linked]
+
+    def get_all_broken_links(self) -> list[BrokenLink]:
+        """Find all broken links across all notes."""
+        return self._broken(self._outgoing())
+
+    def get_orphan_notes(self) -> list[NoteSummary]:
+        """Find notes with no incoming links."""
+        return self._orphans(list(self._outgoing()))
+
+    def link_health(self) -> tuple[int, list[BrokenLink], list[NoteSummary]]:
+        """Scan once, finishing UUID discovery before testing whether targets exist."""
+        notes = list(self._outgoing())
+        return len(notes), self._broken(notes), self._orphans(notes)

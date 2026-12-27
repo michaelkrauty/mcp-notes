@@ -10,7 +10,7 @@ the contribution describe what is stored again.
 
 import os
 from collections import Counter
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -154,6 +154,39 @@ def delete_externally(store, *notes):
     for note in notes:
         store.get_note_path(note.id).unlink()
     store.uuid_index.rebuild()
+
+
+@pytest.mark.parametrize("path_after", ["missing", "restored", "reused"])
+async def test_index_retries_only_unfinished_local_deletions(notes, tmp_path, path_after):
+    indexer, _ = notes
+    store = indexer.note_store
+    gone = store.create("Cited", "first")
+    # An imported note need not carry its UUID in the file name.
+    path = gone.path.rename(gone.path.with_name("imported.md"))
+    store.uuid_index.rebuild()
+    integrity = Mock()
+    integrity.fact_store.get_facts_by_source.return_value = []
+    indexer._get_integrity = lambda: integrity
+
+    # The service already removed the search points. Die after versioning
+    # but before changing the source status, then open a fresh store.
+    with pytest.raises(SystemExit):
+        store.delete(gone.id, mark_deleted=Mock(side_effect=SystemExit))
+    NoteStore(tmp_path / "other").retry_deleted_sources(integrity.mark_note_deleted)
+    integrity.mark_note_deleted.assert_not_called()
+    if path_after == "restored":
+        path.write_text(gone.content)
+    elif path_after == "reused":
+        path.write_text(gone.content.replace(str(gone.id), str(uuid4())))
+    indexer.note_store = NoteStore(store.base_dir)
+    await indexer.index_all()
+    if path_after == "restored":
+        integrity.mark_note_deleted.assert_not_called()
+    else:
+        integrity.mark_note_deleted.assert_called_once_with(gone.id)
+    integrity.reset_mock()
+    await indexer.index_all(force=True)
+    integrity.mark_note_deleted.assert_not_called()
 
 
 @pytest.mark.parametrize("force", [False, True])

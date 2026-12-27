@@ -652,3 +652,23 @@ class TestGetNoteLinksCorruptFrontmatter:
         assert result.outgoing == []
         assert result.incoming == []
         assert result.broken == []
+
+
+def test_link_health_discovers_all_notes_once_before_checking_targets():
+    source, target, missing = uuid4(), uuid4(), uuid4()
+    store = make_mock_note_store()
+    known = set()
+
+    def scan():
+        known.add(source)
+        yield make_parsed_note(source, links=[source, target], body=f"[[{missing}]]"), None
+        known.add(target)
+        yield make_parsed_note(target), None
+
+    store.iter_all.side_effect = scan
+    store.exists.side_effect = known.__contains__
+    total, broken, orphans = LinkResolver(store).link_health()
+    store.iter_all.assert_called_once_with()
+    assert total == 2
+    assert [link.broken_target_id for link in broken] == [missing]
+    assert [note.id for note in orphans] == [source]

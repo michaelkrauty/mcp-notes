@@ -58,18 +58,11 @@ async def check_note_health(*, deps: Deps = DEFAULT_DEPS) -> dict:
     store = deps.get_store()
     links = deps.get_links()
 
-    # Get all notes (this populates parse errors)
-    summaries = store.list_all()
+    total, broken, orphans = links.link_health()
     parse_errors = store.get_parse_errors()
 
-    # Get broken links
-    broken = links.get_all_broken_links()
-
-    # Get orphans
-    orphans = links.get_orphan_notes()
-
     health: dict[str, Any] = {
-        "total_notes": len(summaries),
+        "total_notes": total,
         "parse_errors": len(parse_errors),
         "broken_links": len(broken),
         "orphan_notes": len(orphans),

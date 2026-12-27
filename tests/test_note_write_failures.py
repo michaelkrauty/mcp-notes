@@ -38,7 +38,7 @@ def dependencies(service):
     )
 
 
-@pytest.mark.parametrize("failure", ["unlink", "edit"])
+@pytest.mark.parametrize("failure", ["unlink", "edit", "marker"])
 @pytest.mark.usefixtures("tmp_notes_dir", "offline_collection")
 async def test_delete_records_nothing_if_the_file_cannot_be_removed(failure, monkeypatch):
     service = await get_note_service()
@@ -55,6 +55,10 @@ async def test_delete_records_nothing_if_the_file_cannot_be_removed(failure, mon
             return unlink(path, *args, **kwargs)
 
         monkeypatch.setattr(Path, "unlink", fail_source)
+    elif failure == "marker":
+        monkeypatch.setattr(
+            "mcp_notes.storage.filesystem._atomic_write", Mock(side_effect=OSError("disk full"))
+        )
     else:
         expected += " newer edit"
         checkpoint = git.checkpoint
@@ -97,7 +101,9 @@ async def test_failed_delete_commit_restores_only_an_absent_file(service, replac
     assert not service._git.repo.index.diff("HEAD")
     assert not service._git.repo.head.commit.message.startswith("Delete")
     service._indexer.index_note.assert_awaited_once()
+    service._store.retry_deleted_sources(service._integrity.mark_note_deleted)
     service._integrity.mark_note_deleted.assert_not_called()
+    assert not list(service._store.uuid_index.index_dir.glob("*.deleting"))
     if replaced is None:
         moved = note.path.rename(note.path.with_name("recovered.md"))
         assert service._store.read(note.id).path == moved

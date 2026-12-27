@@ -7,7 +7,7 @@ description: Search and maintain Markdown notes, a glossary and a fact graph. Us
 
 ```bash
 notes release plan -t work -n 5       # search; also --similar NOTE
-notes ls -c work --sort title         # --files prints only paths, also in a search
+notes ls -c work --sort title
 notes show NOTE... --links --history
 notes new "Title" -F draft.md -t work
 notes edit NOTE --title "New" -t done
@@ -24,7 +24,8 @@ notes index                           # after external edits
 ```
 
 - `NOTE` is a UUID or file path. Use `--` before words that are command names.
-- `notes QUERY --files -n 5` returns up to five distinct local files. Date bounds intersect: `--after` includes the date, `--before` excludes it.
+- If you plan to read the notes, `notes QUERY --files -n 3` returns up to three distinct paths without excerpts. `ls` also accepts `--files`.
+- Date bounds intersect: `--after` includes the date, `--before` excludes it.
 - Search text can hold filters: `tag:`, `-tag:`, `category:`, `title:`, `after:` and `before:`. Quote spaces: `notes 'draft title:"release plan"'`. A category includes its children.
 - A hand-written file is a note only as `*.md` below `DIR/notes/`, with `id` (a UUID), `title`, `created` and `modified` in its YAML frontmatter. `notes index` lists the files it leaves out.
 - `--dir DIR` selects a notes directory. Run `notes --dir DIR index` after editing its files outside the CLI.

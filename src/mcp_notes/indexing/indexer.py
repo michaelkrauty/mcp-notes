@@ -329,6 +329,11 @@ class NoteIndexer:
         await self._ensure_global_vocab()
         await self.ensure_collection()
 
+        if (get_integrity := self._get_integrity) is not None:
+            self.note_store.retry_deleted_sources(
+                lambda note_id: get_integrity().mark_note_deleted(note_id)
+            )
+
         # Notes with points before pass 2, including chunk-only groups
         held: dict[str, list[set[str]]] = {}
         indexed: dict[str, str] = {}
@@ -832,7 +837,10 @@ class NoteIndexer:
             # Delete orphaned chunks (old chunks beyond new chunk count)
             # This is safe because new chunks are already upserted
             await self._delete_orphan_chunks(note_id, new_chunk_count)
-            await self._complete_note_index(parsed, category)
+            # A failed registration can leave new words out of otherwise valid
+            # vectors. Keep the note searchable but pending for the next index.
+            if applied:
+                await self._complete_note_index(parsed, category)
         except BaseException:
             # Cancellation counts: like any failure it can land between the
             # group writes and leave a partially replaced note.
