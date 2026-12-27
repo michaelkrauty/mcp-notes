@@ -295,13 +295,14 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915
     s.add_argument(
         "query",
         nargs="*",
-        help="Text, optionally with tag:, -tag:, category:, title:, after: and before:",
+        help="Text, optionally with tag:, -tag:, category:, title:, after: and before:. "
+        "Quote a value with spaces, as in 'title:\"release plan\"'",
     )
     _opts(
         s,
         limit="Maximum results (default: 10, at most 100)",
         tags="Only notes with this tag (repeatable)",
-        category="Only notes in this category",
+        category="Only notes in this category or its children",
         after="Only notes created on or after this date",
         before="Only notes created before this date",
         files="Print distinct local file paths, counting files toward the limit",
@@ -715,6 +716,8 @@ def _shortfall(command: str, result: Any) -> str:
     if command == "facts add" and result.get("errors"):
         total = len(result["results"]) + len(result["errors"])
         return f"{len(result['errors'])} of {total} facts were not added"
+    if command == "status":
+        return str(result.get("embedding", {}).get("error", ""))
     if command == "index" and result.get("index_healthy") is False:
         return "indexing is incomplete; check that the backends are available and retry"
     return ""

@@ -10,10 +10,11 @@ Operations:
 from typing import Any
 
 from vector_core import list_embedding_generations
-from vector_core.errors import EmbeddingServiceError
+from vector_core.errors import EmbeddingServiceError, public_url
 
 from mcp_notes.ops._deps import DEFAULT_DEPS, Deps
 from mcp_notes.ops._mutation import collection_mutation, prepare_collection_mutation
+from mcp_notes.ops.errors import error_code
 from mcp_notes.settings import settings
 
 MAX_ORPHAN_DETAILS = 20
@@ -77,14 +78,7 @@ async def check_note_health(*, deps: Deps = DEFAULT_DEPS) -> dict:
 
     # Add details if there are issues
     if parse_errors:
-        health["parse_error_details"] = [
-            {
-                "path": str(e.path),
-                "error_type": e.error_type,
-                "message": e.message,
-            }
-            for e in parse_errors
-        ]
+        health["parse_error_details"] = [e.to_dict() for e in parse_errors]
 
     if broken:
         health["broken_link_details"] = [
@@ -111,12 +105,23 @@ async def check_note_health(*, deps: Deps = DEFAULT_DEPS) -> dict:
 
 
 async def get_embedding_status(*, deps: Deps = DEFAULT_DEPS) -> dict:
-    """Report the embedding configuration and index generations without changing them."""
+    """Report the embedding configuration and index generations without changing them.
+
+    If Qdrant fails, ``error`` says so and there are no generations.
+    """
     indexer = await deps.get_indexer()
     embedder = indexer.embedder
     logical_name = indexer.logical_collection_name
     identity = embedder.configured_identity() if embedder.dim > 0 else None
-    generations = await list_embedding_generations(indexer.storage, logical_name)
+    error = None
+    try:
+        generations = await list_embedding_generations(indexer.storage, logical_name)
+    except Exception as e:
+        if error_code(e) != "qdrant_error":
+            raise
+        generations = []
+        url = public_url(indexer.storage.url)
+        error = f"Qdrant at {url} is unavailable: {str(e) or type(e).__name__}"
     active = next((info for info in generations if info.active), None)
 
     matches_active = None
@@ -153,6 +158,7 @@ async def get_embedding_status(*, deps: Deps = DEFAULT_DEPS) -> dict:
             }
             for info in generations
         ],
+        **({"error": error} if error else {}),
     }
 
 

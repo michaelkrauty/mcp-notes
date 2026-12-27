@@ -10,6 +10,7 @@ from collections import Counter
 from vector_core.cli_utils import make_list_envelope
 from vector_core.errors import ErrorCode, error_response
 
+from mcp_notes.constants import in_category
 from mcp_notes.models import NoteSummary
 from mcp_notes.ops._deps import DEFAULT_DEPS, Deps
 from mcp_notes.ops._mutation import collection_mutation, prepare_collection_mutation, preview
@@ -47,11 +48,7 @@ async def move_category(
     if not dry_run:
         await prepare_collection_mutation(deps.mutation_indexer)
     matches = [
-        s
-        for s in store.list_all()
-        if old_norm != new_norm
-        and s.category
-        and (s.category == old_norm or s.category.startswith(old_norm + "/"))
+        s for s in store.list_all() if old_norm != new_norm and in_category(s.category, old_norm)
     ]
     if dry_run:
         return preview(matches)

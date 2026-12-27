@@ -80,6 +80,12 @@ async def restore_note_version(
     except Exception as e:
         logger.warning(f"Failed to index restored note: {e}")
 
+    # Facts were taken from another version, or their source was deleted
+    try:
+        deps.get_integrity_manager().mark_note_modified(uuid)
+    except Exception as e:
+        logger.warning(f"Failed to mark fact sources as modified: {e}")
+
     # Return restored note
     try:
         note = store.read(uuid)

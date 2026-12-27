@@ -40,7 +40,8 @@ async def get_status() -> dict:
 
     "health" covers parse errors, broken links and orphan notes. "embedding"
     covers the settings and index generations. Its matches_active is null when
-    there is no active generation or the dimension is not yet known.
+    there is no active generation or the dimension is not yet known. If Qdrant
+    is unavailable, its error says so.
     """
     return await _ops.get_status(deps=_deps())
 
@@ -53,6 +54,7 @@ async def index_notes(force: bool = False) -> dict:
     Index notes, facts and glossary entries, such as after editing files externally.
 
     For facts and glossary entries, "indexed" counts only those that had changed.
+    "parse_error_details" lists files that are no valid notes and were left out.
 
     Args:
         force: Rebuild everything instead of only indexing changes

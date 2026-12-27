@@ -74,6 +74,8 @@ class IndexStatus(BaseModel):
     last_indexed: datetime | None = None
     index_healthy: bool
     error: str | None = None  # Why indexing ended before every note was tried
+    parse_errors: int = 0  # Files that were left out, as they are no valid notes
+    parse_error_details: list[dict[str, str]] = Field(default_factory=list)  # The first of them
 
 
 class BrokenLink(BaseModel):

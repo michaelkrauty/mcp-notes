@@ -3,11 +3,12 @@
 import fcntl
 import logging
 import os
-import tempfile
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
+from stat import S_IMODE
+from uuid import uuid4
 
 from mcp_notes.settings import settings
 
@@ -42,9 +43,14 @@ def read_note_bytes(path: Path) -> bytes:
     return data
 
 
+def normalize_newlines(text: str) -> str:
+    """Translate every line ending to a line feed."""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def read_note_text(path: Path) -> str:
     """Read a bounded UTF-8 file with universal newline translation."""
-    return read_note_bytes(path).decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    return normalize_newlines(read_note_bytes(path).decode("utf-8"))
 
 
 def _fsync_directory(directory: Path) -> None:
@@ -71,6 +77,7 @@ def atomic_write(
     *,
     sync_dir: bool = False,
     replace: bool = True,
+    mode: int | None = None,
 ) -> None:
     """
     Atomically write content to a file using temp file + rename.
@@ -87,11 +94,20 @@ def atomic_write(
         sync_dir: Also fsync the parent directory after the rename, so the
             new directory entry is durable and not only the file's data
         replace: If false, publish only if the destination does not exist
+        mode: Permission bits, by default those of the file being replaced, or
+            the umask's for a new file
     """
+    if mode is None and replace:
+        with suppress(FileNotFoundError):
+            mode = S_IMODE(path.stat().st_mode)
     # Create temp file in same directory (ensures same filesystem for atomic rename)
-    fd, tmp_path = tempfile.mkstemp(dir=path.parent, suffix=".tmp", text=True)
+    tmp_path = str(path.parent / f"{uuid4().hex}.tmp")
+    fd = os.open(tmp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
     try:
         with os.fdopen(fd, "w", encoding=encoding) as f:
+            # Before any content, which a private file's text must not outrun.
+            if mode is not None and S_IMODE(os.fstat(fd).st_mode) != mode:
+                os.fchmod(fd, mode)
             f.write(content)
             f.flush()
             os.fsync(f.fileno())  # Ensure data is written to disk

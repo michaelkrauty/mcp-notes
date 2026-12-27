@@ -13,6 +13,7 @@ from uuid import UUID
 
 from mcp_notes.settings import settings
 from mcp_notes.storage.filesystem import Note, NoteNotFoundError
+from mcp_notes.storage.slugify import slugify_category_path
 
 if TYPE_CHECKING:
     from mcp_notes.facts import SourceIntegrityManager
@@ -66,6 +67,11 @@ def _checkpoint(git: GitManager, note_id: UUID, path: Path, title: str) -> None:
         raise _VersioningError(f"Cannot save the current version of note {note_id} to Git")
 
 
+def _check_category(store: NoteStore, git: GitManager, category: str | None) -> None:
+    if settings.git_enabled and category:
+        git.check_directory(store.notes_dir / slugify_category_path(category))
+
+
 def save_update(
     store: NoteStore,
     git: GitManager,
@@ -83,6 +89,7 @@ def save_update(
     def checkpoint(path: Path, old_title: str) -> None:
         nonlocal old_path
         old_path = path  # Resolved under the note lock, after any external move.
+        _check_category(store, git, category)
         _checkpoint(git, note_id, path, old_title)
 
     try:
@@ -173,6 +180,11 @@ class NoteService:
         Returns:
             NoteOperationResult with created note or error
         """
+        try:
+            _check_category(self._store, self._git, category)
+        except OSError as e:
+            return NoteOperationResult(False, error_code="internal_error", error_message=str(e))
+
         # Create note in store
         note = self._store.create(
             title=title,

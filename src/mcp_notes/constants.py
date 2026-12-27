@@ -20,6 +20,11 @@ def normalize_tag(tag: str) -> str:
     return tag.lower().strip().replace(" ", "-")
 
 
+def in_category(category: str | None, parent: str) -> bool:
+    """Whether a category is ``parent`` or below it: "work/a" is in "work", "work-a" is not."""
+    return f"{category or ''}/".startswith(f"{parent}/")
+
+
 def validate_tag(tag: str) -> tuple[str, str | None]:
     """
     Validate and normalize a tag name.

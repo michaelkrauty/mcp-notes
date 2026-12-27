@@ -4,7 +4,6 @@ import logging
 from unittest.mock import patch
 from uuid import uuid4
 
-from git import IndexFile
 from git.cmd import Git
 from git.exc import GitCommandError
 
@@ -548,7 +547,6 @@ class TestGitCommitErrorHandling:
 
     def test_commit_create_git_error(self, tmp_path, monkeypatch):
         """commit_create returns None when GitCommandError occurs (lines 102-104)."""
-        from git import IndexFile
         from git.exc import GitCommandError
 
         from mcp_notes.settings import settings
@@ -565,16 +563,15 @@ class TestGitCommitErrorHandling:
         notes_dir.mkdir(exist_ok=True)
         (notes_dir / f"{note_id}.md").write_text("content")
 
-        # Use patch to mock IndexFile.commit
+        # Fail while writing the commit
         error = GitCommandError("git commit", 1, "error")
-        with patch.object(IndexFile, "commit", side_effect=error):
+        with patch.object(GitManager, "_write_commit", side_effect=error):
             result = manager.commit_create(note_id, "Test Note")
 
         assert result is None
 
     def test_commit_update_git_error(self, tmp_path, monkeypatch):
         """commit_update returns None when GitCommandError occurs (lines 129-131)."""
-        from git import IndexFile
         from git.exc import GitCommandError
 
         from mcp_notes.settings import settings
@@ -599,14 +596,13 @@ class TestGitCommitErrorHandling:
 
         # Now mock to fail on update
         error = GitCommandError("git commit", 1, "error")
-        with patch.object(IndexFile, "commit", side_effect=error):
+        with patch.object(GitManager, "_write_commit", side_effect=error):
             result = manager.commit_update(note_id, "Test Note")
 
         assert result is None
 
     def test_commit_delete_git_error(self, tmp_path, monkeypatch):
         """commit_delete returns None when GitCommandError occurs (lines 156-158)."""
-        from git import IndexFile
         from git.exc import GitCommandError
 
         from mcp_notes.settings import settings
@@ -632,14 +628,13 @@ class TestGitCommitErrorHandling:
 
         # Mock to fail on delete commit
         error = GitCommandError("git commit", 1, "error")
-        with patch.object(IndexFile, "commit", side_effect=error):
+        with patch.object(GitManager, "_write_commit", side_effect=error):
             result = manager.commit_delete(note_id, "Test Note")
 
         assert result is None
 
     def test_restore_version_git_error(self, tmp_path, monkeypatch):
         """restore_version returns None when GitCommandError occurs (lines 263-265)."""
-        from git import IndexFile
         from git.exc import GitCommandError
 
         from mcp_notes.settings import settings
@@ -666,7 +661,7 @@ class TestGitCommitErrorHandling:
 
         # Mock to fail on restore commit
         error = GitCommandError("git commit", 1, "error")
-        with patch.object(IndexFile, "commit", side_effect=error):
+        with patch.object(GitManager, "_write_commit", side_effect=error):
             result = manager.restore_version(note_id, original_sha, "Test Note")
 
         assert result is None
@@ -1001,7 +996,7 @@ class TestGitManagerCommitMove:
         failure = GitCommandError("git commit", 1, "error")
         with (
             caplog.at_level(logging.WARNING, logger="mcp_notes.storage.git"),
-            patch.object(IndexFile, "commit", side_effect=failure),
+            patch.object(GitManager, "_write_commit", side_effect=failure),
         ):
             result = manager.commit_move(old, new, "Test Note")
 

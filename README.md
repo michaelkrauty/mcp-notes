@@ -17,7 +17,7 @@ Supports stateless MCP `2026-07-28` requests and legacy MCP clients from the sam
 Requires [vector-core](https://github.com/michaelkrauty/vector-core).
 
 ```bash
-pip install git+https://github.com/michaelkrauty/vector-core.git@v2.0.1
+pip install git+https://github.com/michaelkrauty/vector-core.git@v2.0.2
 pip install git+https://github.com/michaelkrauty/mcp-notes.git
 ```
 
@@ -55,8 +55,8 @@ Search is the default command. `notes meeting notes` and `notes search "meeting 
 | `notes tags`, `cat` | List tags and categories. `tags rename`, `tags merge`, and `cat mv` preview affected notes unless you pass `--apply`. |
 | `notes gloss [QUERY]` | List or search glossary entries. `--exact` looks up a term or alias. `gloss set` updates or creates an entry and `gloss rm` removes one. |
 | `notes facts [QUERY]` | List or search facts, filter with `--subject`, `--predicate`, and `--object`, or traverse them with `--entity`, `--neighbors`, and `--from A --to B`. Change them with `facts add`, `edit`, and `rm`. |
-| `notes facts verify [ID]` | Check fact sources. After reviewing a changed source, mark it as current with `--revalidate` and the fact's ID, or `--source-id ID` for every fact that cites it. |
-| `notes status`, `index [--force]` | Inspect health and embedding settings, or index changed notes, facts, and glossary entries. `--force` rebuilds the index. |
+| `notes facts verify [ID]` | Check fact sources. After reviewing a changed source, mark it as current with `--revalidate` and the fact's ID, or `--source-id ID` for every fact that cites it. Edits and deletions of source notes outside the tools count once `notes index` has seen them. |
+| `notes status`, `index [--force]` | Inspect health and embedding settings (without Qdrant, `status` still reports note health, and exits with `1`), or index changed notes, facts, and glossary entries. `--force` rebuilds the index. |
 
 `NOTE` is a UUID or the path of the note's own file, not of a copy. `search` and `ls` print both, or only the paths with `--files`. A search with `--files -n 5` looks for five distinct files in this notes directory, skipping missing files and repeated passages. `ls` and `list` list whatever they follow, as in `notes facts ls`.
 
@@ -123,7 +123,7 @@ The server provides 18 tools and no resources.
 | `query_glossary` | Look up a term or alias, search by meaning, or list entries |
 | `manage_glossary` | Add, update, or delete an entry |
 | `query_facts` | Search, filter, or list facts, get an entity or its neighbors, or find paths between entities |
-| `add_facts` | Add one or more facts, optionally with their sources |
+| `add_facts` | Add one or more facts, optionally with their sources. A source note must be a valid note |
 | `edit_fact` | Change the context, confidence, or validity dates of a fact |
 | `delete_fact` | Delete a fact |
 | `verify_facts` | Find facts whose sources were modified or deleted, or check one fact |
@@ -171,7 +171,9 @@ sources: [{type: note, id: uuid, location: "paragraph 3"}]
 
 `NOTES_DIR` (default `~/notes`) is the base directory. Actual note files live in the `notes/` subdirectory within it. The base directory also contains `.index/`, `.git/`, and `.locks/`.
 
-New notes use `{slug}-{uuid}.md` under category subdirectories. Metadata edits preserve the Markdown body's whitespace and custom frontmatter values, though YAML formatting can change. With Git enabled, the store saves external edits before destructive changes. Its commits leave unrelated staged files alone. History follows the UUID through moves and rewrites, including hand-named files with readable frontmatter. Reusing a path for another note does not combine their histories.
+A hand-written `.md` file below `notes/` needs `id` (a UUID), `title`, `created`, and `modified` in its frontmatter. `notes index` counts files that are no valid notes in `parse_errors`, and names up to 20 with the reason. They do not make the index unhealthy.
+
+New notes use `{slug}-{uuid}.md` under category subdirectories. Edits replace only the fields that change and keep the file's other frontmatter, comments, line endings, and permissions as written; frontmatter that cannot be edited safely in place is rewritten with the same values. With Git enabled, the store saves external edits before destructive changes. Its commits leave unrelated staged files alone and honor Git hooks, clean filters, and attributes. History follows the UUID through moves and rewrites, including hand-named files with readable frontmatter. Reusing a path for another note does not combine their histories.
 
 If Git fails after a note has been saved, the error identifies the saved note. Inspect that file before retrying a creation. Keep `.index/uuid_paths.json`: it also remembers which path owns an ID when copies disagree.
 
@@ -238,7 +240,7 @@ The original collection is retained. Failed builds remain inactive, and compatib
 
 Note-level semantic search ranks complete passage matches and returns distinct notes. Similar-note lookup compares all indexed source passages and uses the best passage-pair score, excluding the source note before retrieval. The short note summary is auxiliary; it does not limit body coverage. Chunk text retains exact body spans, including oversized paragraphs and header-only sections, and highlights use full retained searchable text. Limits include repeated metadata and model role formatting. Metadata that cannot fit as repeated context produces an explicit error rather than being silently shortened.
 
-Explicit fact and glossary searches return distinct entities. Default note/chunk and mixed all-types searches return distinct original source records, grouping their fragments while preserving markerless legacy matches. Winning fact and glossary fragments use lineage-validated canonical display fields and keep highlights from the matching snippet. Similar-note queries use bounded concurrency without limiting source coverage; a failed batch is canceled and joined before the error propagates.
+Explicit fact and glossary searches return distinct entities. Default note/chunk and mixed all-types searches return distinct original source records, grouping their fragments while preserving markerless legacy matches. A note can appear with several passages, but its summary only appears if none of its passages match. Winning fact and glossary fragments use lineage-validated canonical display fields and keep highlights from the matching snippet. Similar-note queries use bounded concurrency without limiting source coverage; a failed batch is canceled and joined before the error propagates.
 
 For exact tokenizer-based input limits, install the optional extra with `uv sync --extra tokenizer` or `pip install 'mcp-notes[tokenizer]'`, then configure vector-core's tokenizer and token limit. Without that extra, vector-core uses its conservative fallback limit. Query and document formatting is handled by the embedding client; callers should provide ordinary, unprefixed text.
 
@@ -251,7 +253,7 @@ tag:project-x
 # Exclude a tag
 -tag:archived
 
-# Filter by category (exact match)
+# Filter by category, including its children
 category:work/projects
 
 # Date filters
@@ -259,7 +261,10 @@ after:2024-01-01
 before:2024-06-30
 
 # Title search
-title:meeting notes
+title:"meeting notes"
+
+# Any value with spaces needs double quotes
+tag:"project x"
 
 # Combined
 project tag:active category:work after:2024-01-01

@@ -8,12 +8,13 @@ through raw, so e.g. ``category="Finance"`` returned zero results even when a
 note plainly lived under that category. This mirrors the tag-normalization fix.
 """
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from mcp_notes.search.engine import NoteSearchEngine
-from mcp_notes.search.filters import SearchFilters, filters_to_qdrant
+from mcp_notes.search.filters import SearchFilters
 
 
 def _categories_in_query_points(mock_client) -> list[str]:
@@ -23,7 +24,10 @@ def _categories_in_query_points(mock_client) -> list[str]:
     if flt is None:
         return []
     return [
-        cond.match.value for cond in (flt.must or []) if getattr(cond, "key", None) == "category"
+        value
+        for cond in (flt.must or [])
+        if getattr(cond, "key", None) == "category"
+        for value in cond.match.any
     ]
 
 
@@ -40,6 +44,11 @@ def mock_engine():
     mock_storage = MagicMock()
     mock_storage.get_client = AsyncMock(return_value=mock_client)
     mock_storage.scroll_points = AsyncMock(return_value=[])
+    categories = ("finance", "finance/tax", "finance-old", "work-projects", None)
+    mock_storage.scroll_records.return_value.__aiter__.return_value = [
+        SimpleNamespace(payload={"note_id": str(i), "title": "Note", "category": category})
+        for i, category in enumerate(categories)
+    ]
 
     mock_embedder = MagicMock()
     mock_embedder.embed_single_cached = AsyncMock(return_value=[0.1] * 1024)
@@ -59,16 +68,6 @@ def mock_engine():
     engine._mock_client = mock_client
     engine._ready_collection = AsyncMock(return_value=engine.collection_name)
     return engine
-
-
-class TestFiltersToQdrantCategory:
-    def test_category_condition_uses_value(self):
-        """A category filter becomes a single 'category' MatchValue condition."""
-        conditions = filters_to_qdrant(SearchFilters(category="work-projects"))
-
-        category_conditions = [c for c in conditions if c.key == "category"]
-        assert len(category_conditions) == 1
-        assert category_conditions[0].match.value == "work-projects"
 
 
 class TestSearchFiltersSetCategory:
@@ -106,9 +105,7 @@ class TestExplicitCategoryNormalization:
 
         await mock_engine.search("meeting", category="Finance")
 
-        values = _categories_in_query_points(mock_client)
-        assert "finance" in values
-        assert "Finance" not in values
+        assert _categories_in_query_points(mock_client) == ["finance", "finance/tax"]
 
     async def test_spaced_category_normalized_to_slug(self, mock_engine):
         mock_client = mock_engine._mock_client
@@ -118,4 +115,4 @@ class TestExplicitCategoryNormalization:
 
         await mock_engine.search("meeting", category="Work & Projects")
 
-        assert "work-projects" in _categories_in_query_points(mock_client)
+        assert _categories_in_query_points(mock_client) == ["work-projects"]

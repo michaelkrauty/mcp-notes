@@ -869,7 +869,8 @@ async def test_blank_selector_does_not_widen_a_revalidation(cited, blank):
 
 async def test_revalidation_reaches_the_stored_vectors(tmp_notes_dir, offline_collection):
     """The points of the facts say whether a source is stale, for filters on it."""
-    source = {"source_type": "note", "source_id": str(uuid4())}
+    note = await notes.create_note("Source", "Project uses Library")
+    source = {"source_type": "note", "source_id": note["id"]}
     fact = await facts.add_fact("Project", "uses", "Library", **source)
     get_integrity_manager().mark_note_modified(UUID(source["source_id"]))
     await health.index_notes()

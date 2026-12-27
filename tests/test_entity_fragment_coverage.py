@@ -315,11 +315,10 @@ async def test_default_search_groups_summary_fragments_without_starving_distinct
             side_effect=CircuitBreakerOpenError("isolated", retry_after=1.0)
         )
     results = await engine.search("TAIL_MARKER", limit=4)
-    assert len(results) == 4
+    # The passage of each note stands in for its summary.
+    assert len(results) == 2
     assert {(result.note.id, result.result_type) for result in results} == {
-        (note_id, "note"),
         (note_id, "chunk"),
-        (legacy_id, "note"),
         (legacy_id, "chunk"),
     }
     assert results.degraded == degraded

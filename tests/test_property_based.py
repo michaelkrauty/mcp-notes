@@ -18,6 +18,10 @@ from mcp_notes.storage.parser import (
     serialize_note,
 )
 
+# A time limit for each example fails on a busy host.
+settings.register_profile("no_deadline", deadline=None)
+settings.load_profile("no_deadline")
+
 
 class TestParseSearchQueryPropertyBased:
     """Property-based tests for search query parsing."""

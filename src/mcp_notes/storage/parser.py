@@ -5,12 +5,13 @@ import re
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 
 import yaml
 
 from mcp_notes.constants import normalize_tag
-from mcp_notes.storage.fileops import read_note_text
+from mcp_notes.storage.fileops import normalize_newlines, read_note_text
 from mcp_notes.storage.slugify import extract_uuid_from_filename
 
 logger = logging.getLogger(__name__)
@@ -61,14 +62,46 @@ FRONTMATTER_PATTERN = re.compile(
 class _NoteLoader(yaml.SafeLoader):
     """Reject duplicate fields rather than silently dropping the first value."""
 
-    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
+    def compose_mapping_node(self, anchor: Any) -> yaml.MappingNode:
+        # Checked before merges (<<) are resolved, which repeat the keys they override.
+        node: yaml.MappingNode = super().compose_mapping_node(anchor)
         keys: set[str] = set()
         for key, _ in node.value:
             if key.tag == "tag:yaml.org,2002:str":
                 if key.value in keys:
                     raise ValueError(f"Invalid YAML frontmatter: duplicate key {key.value!r}")
                 keys.add(key.value)
-        return super().construct_mapping(node, deep=deep)
+        return node
+
+
+def _load_frontmatter(text: str) -> object:
+    """Construct the YAML, but the title and tags as they are written.
+
+    YAML reads an unquoted ``1.10``, ``No`` or ``0123`` as a number or boolean,
+    which would show the user a title or tag that is not in the file.
+    """
+    loader = _NoteLoader(text)
+    try:
+        node = loader.get_single_node()
+        data = loader.construct_document(node) if node is not None else None
+    finally:
+        loader.dispose()
+
+    def source(node: yaml.Node, value: object) -> object:
+        if isinstance(node, yaml.ScalarNode) and value is not None:
+            return node.value
+        return value
+
+    if isinstance(node, yaml.MappingNode) and isinstance(data, dict):
+        # Merged defaults come first, so the last node of a key is the one in effect.
+        nodes = {k.value: v for k, v in node.value if k.tag == "tag:yaml.org,2002:str"}
+        for name in nodes.keys() & {"title", "tags"}:
+            child, value = nodes[name], data[name]
+            if isinstance(child, yaml.SequenceNode) and isinstance(value, list):
+                data[name] = [source(*item) for item in zip(child.value, value, strict=True)]
+            else:
+                data[name] = source(child, value)
+    return data
 
 
 def read_parsed_note(path: Path, expected_id: UUID | None = None) -> ParsedNote:
@@ -106,7 +139,7 @@ def parse_note(file_content: str) -> ParsedNote:  # noqa: PLR0912
         raise FrontmatterTooLargeError(frontmatter_bytes)
 
     try:
-        frontmatter = yaml.load(frontmatter_str, Loader=_NoteLoader)
+        frontmatter = _load_frontmatter(frontmatter_str)
     except yaml.YAMLError as e:
         raise ValueError(f"Invalid YAML frontmatter: {e}") from e
 
@@ -144,23 +177,16 @@ def parse_note(file_content: str) -> ParsedNote:  # noqa: PLR0912
     # coalesce duplicates that canonicalization can produce (e.g. "My Tag" and
     # "my-tag" both map to "my-tag"), preserving first-seen order, so a single
     # note is not counted twice by list_tags.
-    tags = list(dict.fromkeys(n for n in (normalize_tag(str(t)) for t in tags) if n))
+    tags = list(
+        dict.fromkeys(n for n in (normalize_tag(str(t)) for t in tags if t is not None) if n)
+    )
 
     category = frontmatter.get("category")
     if category:
         category = str(category).strip()
 
     # Parse links (list of UUIDs)
-    raw_links = frontmatter.get("links", [])
-    if not isinstance(raw_links, list):
-        raw_links = [raw_links] if raw_links else []
-
-    links = []
-    for link in raw_links:
-        try:
-            links.append(UUID(str(link)))
-        except ValueError:
-            logger.debug(f"Skipping invalid UUID in note links: {link}")
+    links, _ = _split_links(frontmatter.get("links"))
 
     return ParsedNote(
         id=note_id,
@@ -174,6 +200,18 @@ def parse_note(file_content: str) -> ParsedNote:  # noqa: PLR0912
         raw_frontmatter=frontmatter,
         body=body,
     )
+
+
+def _split_links(raw: object) -> tuple[list[UUID], list[object]]:
+    """Separate links to notes from anything else the user keeps in that field."""
+    links: list[UUID] = []
+    others: list[object] = []
+    for link in raw if isinstance(raw, list) else [raw] if raw else []:
+        try:
+            links.append(UUID(str(link)))
+        except ValueError:
+            others.append(link)
+    return links, others
 
 
 def _parse_datetime(value: str | datetime | date | None) -> datetime:
@@ -216,6 +254,155 @@ def _parse_datetime(value: str | datetime | date | None) -> datetime:
     raise ValueError(f"Cannot parse datetime: {value}")
 
 
+def _dump(fields: dict[str, object], *, flow: bool = False) -> str:
+    """Serialize fields as block YAML, optionally with lists in flow style."""
+    text: str = yaml.safe_dump(
+        fields,
+        default_flow_style=None if flow else False,
+        allow_unicode=True,
+        sort_keys=False,
+    )
+    return text
+
+
+def _node_end(node: yaml.Node) -> int:
+    """Where a node's text ends; a block list's own mark includes later comments."""
+    if isinstance(node, yaml.CollectionNode) and not node.flow_style and node.value:
+        last = node.value[-1]
+        return _node_end(last[1] if isinstance(last, tuple) else last)
+    end: int = node.end_mark.index
+    return end
+
+
+def _replace_fields(text: str, fields: dict[str, object], newline: str) -> str:
+    """Replace or add top-level fields in frontmatter text, touching nothing else."""
+    root = yaml.compose(text, Loader=_NoteLoader)
+    if not isinstance(root, yaml.MappingNode) or root.flow_style:
+        raise ValueError("Frontmatter is not a block mapping")
+    nodes = {k.value: (k, v) for k, v in root.value if isinstance(k, yaml.ScalarNode)}
+    indent = newline + " " * root.start_mark.column
+    edits = []
+    for name, field in fields.items():
+        key, value = nodes.get(name) or (None, nodes["modified"][1])
+        flow = key is not None and isinstance(value, yaml.SequenceNode) and bool(value.flow_style)
+        new = _dump({name: field}, flow=flow).removesuffix("\n").replace("\n", indent)
+        if key is not None:
+            start, end = key.start_mark.index, _node_end(value)
+            # A block scalar's text includes the line break that ends it.
+            end = start + len(text[start:end].rstrip())
+        else:
+            # Below the timestamp, which every note has and every edit replaces.
+            after = re.compile(r"[^\r\n]*").match(text, _node_end(value))
+            assert after is not None
+            start = end = after.end()
+            new = indent + new
+        edits.append((start, end, new))
+    for start, end, new in sorted(edits, reverse=True):
+        text = text[:start] + new + text[end:]
+    return text
+
+
+def _keep_newlines(raw: str, new: str) -> str:
+    """Give text derived from ``raw`` the line endings of the lines it kept."""
+    if "\r" not in raw:
+        return new
+    old_lines = re.findall(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+", raw)
+    new_lines = re.findall(r"[^\n]*\n|[^\n]+", new)
+    same = [normalize_newlines(line) for line in old_lines]
+    limit = min(len(same), len(new_lines))
+    head = 0
+    while head < limit and same[head] == new_lines[head]:
+        head += 1
+    tail = 0
+    while tail < limit - head and same[-1 - tail] == new_lines[-1 - tail]:
+        tail += 1
+    middle = "".join(new_lines[head : len(new_lines) - tail])
+    if raw.count("\r\n") * 2 > raw.count("\n"):
+        middle = re.sub(r"(?<!\r)\n", "\r\n", middle)
+    return "".join([*old_lines[:head], middle, *old_lines[len(old_lines) - tail :]])
+
+
+def update_note(
+    raw: str,
+    *,
+    title: str,
+    body: str | None,
+    tags: list[str],
+    links: list[UUID],
+    modified: datetime,
+) -> str:
+    """
+    Edit a note's text, leaving everything that does not change as it was written.
+
+    Falls back to serializing the whole frontmatter where the edited text would
+    not read back as intended.
+
+    Args:
+        raw: Current file content, with its original line endings
+        title: Note title
+        body: New body, or None to keep the current one
+        tags: Note tags
+        links: Linked note UUIDs
+        modified: Modification timestamp
+
+    Returns:
+        Complete note file content
+    """
+    parsed = parse_note(normalize_newlines(raw))
+    fields: dict[str, object] = {"modified": modified.isoformat()}
+    if title != parsed.title:
+        fields["title"] = title
+    if tags != parsed.tags:
+        fields["tags"] = tags
+    _, others = _split_links(parsed.raw_frontmatter.get("links"))
+    if set(links) != set(parsed.links):
+        fields["links"] = [*others, *map(str, links)]
+    new_body = parsed.body if body is None else body
+    raw_body, newline = new_body, "\n"
+
+    def unedited(note: ParsedNote) -> str:
+        # Compared as text, since NaN differs from itself and 1 equals True.
+        return repr([item for item in note.raw_frontmatter.items() if item[0] not in fields])
+
+    match = FRONTMATTER_PATTERN.match(raw)
+    if match is not None:
+        newline = "\r\n" if raw[: match.start(1)].endswith("\r\n") else "\n"
+        raw_body = raw[match.end() :]
+        if body is not None:
+            raw_body = _keep_newlines(raw_body, body)
+        try:
+            frontmatter = _replace_fields(match.group(1), fields, newline)
+            closing = raw[match.end(1) : match.end()]
+            separated = normalize_newlines(closing).endswith("\n\n")
+            if body is not None and body.startswith(("\n", "\r")) and not separated:
+                # The reader takes one blank line for the separator.
+                closing += newline
+            text = raw[: match.start(1)] + frontmatter + closing + raw_body
+            result = parse_note(normalize_newlines(text))
+            if (
+                (result.id, result.title, result.tags) == (parsed.id, title, tags)
+                and set(result.links) == set(links)
+                and (result.created, result.modified) == (parsed.created, modified)
+                and result.body == normalize_newlines(new_body)
+                and unedited(result) == unedited(parsed)
+            ):
+                return text
+        except (LookupError, ValueError, yaml.YAMLError) as e:
+            logger.debug(f"Cannot edit frontmatter in place: {e}")
+
+    if normalize_newlines(raw_body) != normalize_newlines(new_body):
+        raw_body = new_body
+    header = serialize_note(
+        note_id=parsed.id,
+        title=title,
+        body="",
+        created=parsed.created,
+        modified=modified,
+        extra_frontmatter={**parsed.raw_frontmatter, **fields},
+    )
+    return header.replace("\n", newline) + raw_body
+
+
 def serialize_note(
     note_id: UUID,
     title: str,
@@ -243,7 +430,7 @@ def serialize_note(
         links: Optional list of linked UUIDs
         created: Creation timestamp (defaults to now)
         modified: Modification timestamp (defaults to now)
-        extra_frontmatter: Preserve user fields other than the ones managed here
+        extra_frontmatter: Further fields, which do not replace the ones given above
 
     Returns:
         Complete note file content
@@ -255,7 +442,7 @@ def serialize_note(
     created = created or now
     modified = modified or now
 
-    frontmatter: dict[str, str | list[str]] = {
+    frontmatter: dict[str, object] = {
         "id": str(note_id),
         "title": title,
         "created": created.isoformat(),
@@ -272,16 +459,11 @@ def serialize_note(
 
     if extra_frontmatter:
         for key, value in extra_frontmatter.items():
-            if key not in frontmatter and key not in {"tags", "links", "category"}:
+            if key not in frontmatter:
                 frontmatter[key] = value
 
     # Serialize YAML
-    yaml_str = yaml.safe_dump(
-        frontmatter,
-        default_flow_style=False,
-        allow_unicode=True,
-        sort_keys=False,
-    )
+    yaml_str = _dump(frontmatter)
     size = len(yaml_str.removesuffix("\n").encode("utf-8"))
     if size > MAX_FRONTMATTER_SIZE:
         raise FrontmatterTooLargeError(size)
