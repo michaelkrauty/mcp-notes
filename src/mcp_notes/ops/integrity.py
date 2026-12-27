@@ -17,7 +17,7 @@ from mcp_notes.facts import FactNotFoundError, SourceStatus, SourceType, set_sou
 from mcp_notes.ops._deps import DEFAULT_DEPS, Deps
 from mcp_notes.ops._mutation import collection_mutation, prepare_collection_mutation
 from mcp_notes.ops.errors import is_outage
-from mcp_notes.ops.facts import index_facts
+from mcp_notes.ops.facts import index_facts, index_sources
 
 if TYPE_CHECKING:
     from mcp_notes.facts import Fact
@@ -129,6 +129,9 @@ async def revalidate_fact_sources(
         count = integrity.revalidate_sources(source_type=kind, source_id=source_uuid)
     else:
         count = set_source_status(store, fact_uuid, SourceStatus.ACTIVE)
+    if indexable and (fact_uuid or source_uuid):
+        # The facts were checked against the notes as they are now.
+        await index_sources(cited, deps)
 
     result: dict[str, Any] = {"revalidated_count": count}
     if changed and not (indexable and await index_facts([store.read(i) for i in changed], deps)):

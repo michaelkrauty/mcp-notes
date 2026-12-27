@@ -98,6 +98,19 @@ async def test_fact_added_after_the_edit_survives_a_metadata_change():
     assert stale["object"] == "Alpha"
 
 
+@pytest.mark.parametrize("by", ["source_id", "fact_id"])
+async def test_fact_revalidated_after_the_edit_survives_a_metadata_change(by):
+    note_id, path = await cited_note()
+    replace(path, "Alpha", "Beta")
+    await index_notes()
+    (stale,) = (await verify_facts())["results"]
+    replace(path, "Beta", "Alpha again")
+    await revalidate_fact_sources(**{by: note_id if by == "source_id" else stale["id"]})
+    await update_note(note_id, title="New title")
+    await index_notes()
+    assert await statuses() == {"active": 1}
+
+
 async def test_category_search_finds_passages_without_a_summary(offline_collection):
     await create_note(title="Source", content="Project uses Alpha", category="work/tools")
     only = models.FieldCondition(key="type", match=models.MatchValue(value="note"))

@@ -204,7 +204,7 @@ async def index_facts(facts: "list[Fact]", deps: Deps) -> bool:
     return complete
 
 
-async def _index_sources(facts: "list[Fact]", deps: Deps) -> None:
+async def index_sources(facts: "list[Fact]", deps: Deps) -> None:
     """Index the cited notes as they are now, so that later edits and deletions are noticed."""
     sources = [source for fact in facts for source in fact.sources]
     for note_id in {s.source_id for s in sources if s.source_type == SourceType.NOTE}:
@@ -271,7 +271,7 @@ async def add_fact(
             f"Fact already exists with same subject/predicate/object (id={e.existing_id})",
         )
     await index_facts([fact], deps)
-    await _index_sources([fact], deps)
+    await index_sources([fact], deps)
     return fact.to_dict()
 
 
@@ -306,7 +306,7 @@ async def add_facts_batch(facts: list[dict], *, deps: Deps = DEFAULT_DEPS) -> di
         reasons = "; ".join(f"row {e['index']}: {e['error']}" for e in errors)
         return error_response(ErrorCode.INVALID_INPUT, reasons, details={"errors": errors})
     await index_facts(added, deps)
-    await _index_sources(added, deps)
+    await index_sources(added, deps)
     return {
         "added": len(added),
         "duplicates": len(results) - len(added),
