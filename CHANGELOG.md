@@ -10,17 +10,19 @@ This release uses vector-core 2.0.2. Existing indexes keep working and nothing n
 - Search shows the best matching passage of a note in place of its summary, so a note no longer takes two places for the same text.
 - `notes index` and `index_notes` report the files under `notes/` that are not valid notes: `parse_errors` counts them, and up to 20 are named with the reason.
 - `notes status` works without Qdrant. It reports the state of the notes and the address that failed, and exits with 1.
-- `facts add` rejects a source note that does not exist in the current notes directory.
+- `facts add` rejects a source note that does not exist in the current notes directory or is not a valid note. It indexes a source note that was never indexed, so that later edits and deletions of it are noticed.
 - Note commits run the hooks that Git would run, including those from `core.hooksPath`, linked worktrees and `prepare-commit-msg`. A failing `post-commit` hook is logged, because the commit already exists.
+- A note with unsaved outside edits is not changed, deleted or restored if a hook keeps exactly that text out of the commit that should save it, by unstaging or reformatting it. If the hook reformatted the file itself, trying again works. A save that a hook unstages is reported as not committed.
+- A note is not created in or moved to a category where Git still has a file with the directory's name. The deletion of that file has to be committed first, instead of becoming part of the note's commit.
 
 ### Fixed
 
 - Filter values may be quoted: `title:"release plan"`, `tag:"to do"`.
-- Changing a title or tags rewrites only those frontmatter fields. Other values, comments, CRLF line endings and file permissions stay as they were. Titles and tags such as `1.10` or `No` are read as written.
+- Changing a title or tags rewrites only those frontmatter fields. Other values, comments, CRLF line endings and file permissions stay as they were. Titles and tags such as `1.10` or `No` are read as written. YAML merges (`<<`) whose values are overridden can be read, and a value that refers to an edited one by alias keeps its meaning.
 - `post-commit` hooks run after HEAD has moved, so they see the new commit.
 - Note commits apply Git clean filters, and history and restore reverse them.
 - A note commit waits for a briefly locked Git index and retries when another commit lands first.
-- Edits and deletions made outside the tool mark the facts that cite the note, as edits through the tool do.
+- Edits and deletions made outside the tool mark the facts that cite the note, as edits through the tool do. Facts added or verified after the edit stay current.
 
 ## [3.1.0] - 2026-12-26
 

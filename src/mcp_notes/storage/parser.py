@@ -2,10 +2,10 @@
 
 import logging
 import re
-from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 
 import yaml
@@ -62,18 +62,20 @@ FRONTMATTER_PATTERN = re.compile(
 class _NoteLoader(yaml.SafeLoader):
     """Reject duplicate fields rather than silently dropping the first value."""
 
-    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
+    def compose_mapping_node(self, anchor: Any) -> yaml.MappingNode:
+        # Checked before merges (<<) are resolved, which repeat the keys they override.
+        node: yaml.MappingNode = super().compose_mapping_node(anchor)
         keys: set[str] = set()
         for key, _ in node.value:
             if key.tag == "tag:yaml.org,2002:str":
                 if key.value in keys:
                     raise ValueError(f"Invalid YAML frontmatter: duplicate key {key.value!r}")
                 keys.add(key.value)
-        return super().construct_mapping(node, deep=deep)
+        return node
 
 
-def _load_frontmatter(text: str) -> tuple[object, dict[str, object]]:
-    """Construct the YAML, and separately the title and tags as they are written.
+def _load_frontmatter(text: str) -> object:
+    """Construct the YAML, but the title and tags as they are written.
 
     YAML reads an unquoted ``1.10``, ``No`` or ``0123`` as a number or boolean,
     which would show the user a title or tag that is not in the file.
@@ -90,19 +92,16 @@ def _load_frontmatter(text: str) -> tuple[object, dict[str, object]]:
             return node.value
         return value
 
-    written: dict[str, object] = {}
     if isinstance(node, yaml.MappingNode) and isinstance(data, dict):
-        for key, child in node.value:
-            if key.value not in ("title", "tags"):
-                continue
-            value = data[key.value]
+        # Merged defaults come first, so the last node of a key is the one in effect.
+        nodes = {k.value: v for k, v in node.value if k.tag == "tag:yaml.org,2002:str"}
+        for name in nodes.keys() & {"title", "tags"}:
+            child, value = nodes[name], data[name]
             if isinstance(child, yaml.SequenceNode) and isinstance(value, list):
-                written[key.value] = [
-                    source(*item) for item in zip(child.value, value, strict=True)
-                ]
+                data[name] = [source(*item) for item in zip(child.value, value, strict=True)]
             else:
-                written[key.value] = source(child, value)
-    return data, written
+                data[name] = source(child, value)
+    return data
 
 
 def read_parsed_note(path: Path, expected_id: UUID | None = None) -> ParsedNote:
@@ -140,7 +139,7 @@ def parse_note(file_content: str) -> ParsedNote:  # noqa: PLR0912
         raise FrontmatterTooLargeError(frontmatter_bytes)
 
     try:
-        frontmatter, written = _load_frontmatter(frontmatter_str)
+        frontmatter = _load_frontmatter(frontmatter_str)
     except yaml.YAMLError as e:
         raise ValueError(f"Invalid YAML frontmatter: {e}") from e
 
@@ -168,7 +167,7 @@ def parse_note(file_content: str) -> ParsedNote:  # noqa: PLR0912
     modified = _parse_datetime(frontmatter["modified"])
 
     # Parse optional fields
-    tags = written.get("tags", frontmatter.get("tags", []))
+    tags = frontmatter.get("tags", [])
     if not isinstance(tags, list):
         tags = [tags] if tags else []
     # Normalize through the single source of truth so a hand-edited or imported
@@ -191,7 +190,7 @@ def parse_note(file_content: str) -> ParsedNote:  # noqa: PLR0912
 
     return ParsedNote(
         id=note_id,
-        title=str(written.get("title", frontmatter["title"])),
+        title=str(frontmatter["title"]),
         content=file_content,
         tags=tags,
         category=category,
@@ -361,10 +360,9 @@ def update_note(
     new_body = parsed.body if body is None else body
     raw_body, newline = new_body, "\n"
 
-    def custom(note: ParsedNote) -> str:
+    def unedited(note: ParsedNote) -> str:
         # Compared as text, since NaN differs from itself and 1 equals True.
-        managed = {"title", "tags", "links", "modified"}
-        return repr([item for item in note.raw_frontmatter.items() if item[0] not in managed])
+        return repr([item for item in note.raw_frontmatter.items() if item[0] not in fields])
 
     match = FRONTMATTER_PATTERN.match(raw)
     if match is not None:
@@ -386,7 +384,7 @@ def update_note(
                 and set(result.links) == set(links)
                 and (result.created, result.modified) == (parsed.created, modified)
                 and result.body == normalize_newlines(new_body)
-                and custom(result) == custom(parsed)
+                and unedited(result) == unedited(parsed)
             ):
                 return text
         except (LookupError, ValueError, yaml.YAMLError) as e:
@@ -398,11 +396,9 @@ def update_note(
         note_id=parsed.id,
         title=title,
         body="",
-        tags=tags,
-        links=[*others, *links],
         created=parsed.created,
         modified=modified,
-        extra_frontmatter=parsed.raw_frontmatter,
+        extra_frontmatter={**parsed.raw_frontmatter, **fields},
     )
     return header.replace("\n", newline) + raw_body
 
@@ -413,7 +409,7 @@ def serialize_note(
     body: str,
     tags: list[str] | None = None,
     category: str | None = None,  # Kept for API compat, but NOT written to frontmatter
-    links: Sequence[object] | None = None,
+    links: list[UUID] | None = None,
     created: datetime | None = None,
     modified: datetime | None = None,
     *,
@@ -434,7 +430,7 @@ def serialize_note(
         links: Optional list of linked UUIDs
         created: Creation timestamp (defaults to now)
         modified: Modification timestamp (defaults to now)
-        extra_frontmatter: Preserve user fields other than the ones managed here
+        extra_frontmatter: Further fields, which do not replace the ones given above
 
     Returns:
         Complete note file content
@@ -463,7 +459,7 @@ def serialize_note(
 
     if extra_frontmatter:
         for key, value in extra_frontmatter.items():
-            if key not in frontmatter and key not in {"tags", "links"}:
+            if key not in frontmatter:
                 frontmatter[key] = value
 
     # Serialize YAML

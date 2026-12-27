@@ -123,7 +123,7 @@ The server provides 18 tools and no resources.
 | `query_glossary` | Look up a term or alias, search by meaning, or list entries |
 | `manage_glossary` | Add, update, or delete an entry |
 | `query_facts` | Search, filter, or list facts, get an entity or its neighbors, or find paths between entities |
-| `add_facts` | Add one or more facts, optionally with their sources. A source note must exist |
+| `add_facts` | Add one or more facts, optionally with their sources. A source note must be a valid note |
 | `edit_fact` | Change the context, confidence, or validity dates of a fact |
 | `delete_fact` | Delete a fact |
 | `verify_facts` | Find facts whose sources were modified or deleted, or check one fact |

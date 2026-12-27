@@ -30,6 +30,8 @@ from mcp_notes.ops._mutation import collection_mutation, prepare_collection_muta
 from mcp_notes.ops.errors import is_outage
 from mcp_notes.ops.search import search_records
 from mcp_notes.settings import settings
+from mcp_notes.storage.fileops import NoteTooLargeError
+from mcp_notes.storage.filesystem import NoteNotFoundError, PathTraversalError
 
 if TYPE_CHECKING:
     from mcp_notes.facts import Fact, FactStore
@@ -140,10 +142,12 @@ def _check_source(row: Mapping[str, Any], deps: Deps) -> FactSource | None:
         raise ValueError(f"Invalid source_id UUID: {source_id}") from None
     if kind == SourceType.NOTE and source_uuid:
         store = deps.get_store()
-        if store.locate(source_uuid) is None:
-            store.uuid_index.rebuild()  # It can be a new file that nothing has read yet.
-            if store.locate(source_uuid) is None:
-                raise ValueError(f"No source note {source_uuid} in {store.notes_dir}")
+        try:
+            store.read(source_uuid)
+        except (NoteNotFoundError, PathTraversalError):
+            raise ValueError(f"No source note {source_uuid} in {store.notes_dir}") from None
+        except (NoteTooLargeError, OSError, ValueError) as e:
+            raise ValueError(f"Source note {source_uuid} is not a valid note: {e}") from e
     return FactSource(
         source_type=kind,
         source_id=source_uuid,
@@ -200,6 +204,21 @@ async def index_facts(facts: "list[Fact]", deps: Deps) -> bool:
     return complete
 
 
+async def _index_new_sources(facts: "list[Fact]", deps: Deps) -> None:
+    """Index the cited notes that never were, or a later edit or deletion would go unnoticed."""
+    sources = [source for fact in facts for source in fact.sources]
+    for note_id in {s.source_id for s in sources if s.source_type == SourceType.NOTE}:
+        if note_id is None:
+            continue
+        try:
+            indexer = await deps.mutation_indexer()
+            await indexer.index_new_note(note_id, retry_timeout=settings.interactive_retry_timeout)
+        except Exception as e:
+            logger.warning(f"Failed to index source note {note_id}: {e}")
+            if is_outage(e):
+                return
+
+
 @collection_mutation
 async def add_fact(
     subject: str,
@@ -252,6 +271,7 @@ async def add_fact(
             f"Fact already exists with same subject/predicate/object (id={e.existing_id})",
         )
     await index_facts([fact], deps)
+    await _index_new_sources([fact], deps)
     return fact.to_dict()
 
 
@@ -286,6 +306,7 @@ async def add_facts_batch(facts: list[dict], *, deps: Deps = DEFAULT_DEPS) -> di
         reasons = "; ".join(f"row {e['index']}: {e['error']}" for e in errors)
         return error_response(ErrorCode.INVALID_INPUT, reasons, details={"errors": errors})
     await index_facts(added, deps)
+    await _index_new_sources(added, deps)
     return {
         "added": len(added),
         "duplicates": len(results) - len(added),

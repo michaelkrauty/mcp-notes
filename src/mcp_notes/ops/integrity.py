@@ -6,7 +6,6 @@ Operations:
 """
 
 import logging
-from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
@@ -14,14 +13,14 @@ from vector_core import validate_limit
 from vector_core.cli_utils import make_list_envelope
 from vector_core.errors import ErrorCode, error_response
 
-from mcp_notes.facts import FactNotFoundError, SourceStatus, SourceType
+from mcp_notes.facts import FactNotFoundError, SourceStatus, SourceType, set_source_status
 from mcp_notes.ops._deps import DEFAULT_DEPS, Deps
 from mcp_notes.ops._mutation import collection_mutation, prepare_collection_mutation
 from mcp_notes.ops.errors import is_outage
 from mcp_notes.ops.facts import index_facts
 
 if TYPE_CHECKING:
-    from mcp_notes.facts import Fact, FactStore
+    from mcp_notes.facts import Fact
 
 logger = logging.getLogger(__name__)
 
@@ -129,7 +128,7 @@ async def revalidate_fact_sources(
         integrity = deps.get_integrity_manager()
         count = integrity.revalidate_sources(source_type=kind, source_id=source_uuid)
     else:
-        count = _revalidate_fact(store, fact_uuid)
+        count = set_source_status(store, fact_uuid, SourceStatus.ACTIVE)
 
     result: dict[str, Any] = {"revalidated_count": count}
     if changed and not (indexable and await index_facts([store.read(i) for i in changed], deps)):
@@ -183,25 +182,3 @@ def _has_stale_source(
         and source_id in (None, source.source_id)
         for source in fact.sources
     )
-
-
-def _revalidate_fact(store: "FactStore", fact_id: UUID) -> int:
-    """Mark the sources of one fact as current, and return how many it has.
-
-    FactStore selects sources only by what they refer to, and would mark them for
-    every other fact that cites them too, although those were not checked.
-    """
-    now = datetime.now(UTC).isoformat()
-    active = SourceStatus.ACTIVE.value
-    connection = store._get_conn()
-    with connection:
-        # The indexed fact shows the status of its sources, so it has changed too.
-        connection.execute(
-            "UPDATE facts SET modified = ? WHERE id IN "
-            "(SELECT fact_id FROM fact_sources WHERE fact_id = ? AND status != ?)",
-            (now, str(fact_id), active),
-        )
-        return connection.execute(
-            "UPDATE fact_sources SET status = ?, verified_at = ? WHERE fact_id = ?",
-            (active, now, str(fact_id)),
-        ).rowcount

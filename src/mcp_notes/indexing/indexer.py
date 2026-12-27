@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import logging
+import math
 from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
@@ -45,7 +46,12 @@ from vector_core.storage.embedding_migration import (
 from vector_core.storage.embedding_sources import stored_embedding_text
 from vector_core.storage.qdrant import sparse_indices
 
-from mcp_notes.facts import SourceIntegrityManager, SourceStatus, SourceType
+from mcp_notes.facts import (
+    SourceIntegrityManager,
+    SourceStatus,
+    SourceType,
+    set_source_status,
+)
 from mcp_notes.indexing.chunker import chunk_note, generate_note_summary
 from mcp_notes.models import IndexStatus
 from mcp_notes.settings import settings
@@ -762,6 +768,20 @@ class NoteIndexer:
         async with self.collection_operation():
             await self._index_one_note(note_id, retry_timeout=retry_timeout)
 
+    async def index_new_note(self, note_id: UUID, *, retry_timeout: float | None = None) -> None:
+        """Index one note, unless it is indexed already, even if in an earlier version."""
+        async with self.collection_operation():
+            payloads = await self.storage.scroll_points(
+                self.collection_name,
+                filter_conditions=[
+                    FieldCondition(key="type", match=MatchValue(value="note")),
+                    FieldCondition(key="note_id", match=MatchValue(value=str(note_id))),
+                ],
+                payload_fields=["note_hash"],
+            )
+            if not any(payload.get("note_hash") for payload in payloads):
+                await self._index_one_note(note_id, retry_timeout=retry_timeout)
+
     async def _index_one_note(self, note_id: UUID, *, retry_timeout: float | None = None) -> None:
         """
         Index a single note using upsert-then-delete-orphans pattern.
@@ -1213,32 +1233,27 @@ class NoteIndexer:
         if self._get_integrity is None or not notes:
             return
         try:
-            integrity = self._get_integrity()
+            store = self._get_integrity().fact_store
             by_id = {note.id: note for note in notes}
             only = notes[0].id if len(notes) == 1 else None
-            # When each cited note was last known to support a fact, None if it was deleted
-            checked: dict[UUID, list[datetime | None]] = {}
-            for fact in integrity.fact_store.get_facts_by_source(SourceType.NOTE, only):
-                for source in fact.sources:
-                    if source.source_type != SourceType.NOTE or source.source_id not in by_id:
-                        continue
-                    if source.status == SourceStatus.DELETED:
-                        checked.setdefault(source.source_id, []).append(None)
-                    elif source.status == SourceStatus.ACTIVE:
-                        time = source.verified_at or fact.created
-                        checked.setdefault(source.source_id, []).append(time)
-            if not checked:
+            cited = [
+                (fact, source, by_id[source.source_id])
+                for fact in store.get_facts_by_source(SourceType.NOTE, only)
+                for source in fact.sources
+                if source.source_type == SourceType.NOTE and source.source_id in by_id
+            ]
+            if not cited:
                 return
-            edited = await self._edited_note_ids([by_id[note_id] for note_id in checked])
-            for note_id, times in checked.items():
-                path = by_id[note_id].path
-                # Unlike mtime, ctime also shows when an older file was moved here.
-                changed = datetime.fromtimestamp(path.stat().st_ctime, UTC) if path else None
-                if None in times or (
-                    note_id in edited
-                    and any(changed is None or time < changed for time in times if time)
-                ):
-                    integrity.mark_note_modified(note_id)
+            edited = await self._edited_note_ids(list({n.id: n for _, _, n in cited}.values()))
+            for fact, source, note in cited:
+                if source.status == SourceStatus.ACTIVE and note.id in edited:
+                    # Unlike mtime, ctime also shows when an older file was moved here.
+                    changed = note.path.stat().st_ctime if note.path else math.inf
+                    stale = (source.verified_at or fact.created).timestamp() < changed
+                else:
+                    stale = source.status == SourceStatus.DELETED
+                if stale:
+                    set_source_status(store, fact.id, SourceStatus.MODIFIED, note.id)
         except Exception as e:
             logger.warning(f"Could not mark the facts that cite edited notes: {e}")
 

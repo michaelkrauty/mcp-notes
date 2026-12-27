@@ -48,6 +48,10 @@ class _HeadBusyError(OSError):
     """HEAD moved or was locked, so the commit must be rebuilt on the new one."""
 
 
+class NoteNotCommittedError(OSError):
+    """A hook kept the current text of a note out of the commit."""
+
+
 def _exclude_patterns(content: bytes) -> list[bytes]:
     """Split an exclude file into patterns the way git does.
 
@@ -334,6 +338,8 @@ __pycache__/
                         retrying = True
                         time.sleep(delay)
             except (CommandError, OSError, ValueError) as e:
+                if skip_unchanged and isinstance(e, NoteNotCommittedError):
+                    raise
                 logger.error(f"Git commit ({action}) failed: {e}")
                 return None
         if sha is None or not changed:
@@ -394,6 +400,7 @@ __pycache__/
             previous = self._find_note_path_in_tree(head, note_id, hint)
         if action == "delete" and not previous:
             return None
+        staged = None
         with TemporaryDirectory(dir=repo.git_dir) as tmp:
             index = Path(tmp) / "index"
             env = self._env(index)
@@ -403,10 +410,49 @@ __pycache__/
                 repo.git.update_index("--force-remove", "--", previous, env=env)
             if action != "delete":
                 # Applies clean filters and line-ending attributes, but not ignore rules.
-                repo.git.update_index("--add", "--replace", "--", rel, env=env)
+                # Fails where HEAD has a file in place of a directory, or the reverse,
+                # since committing the note would delete that unrelated path.
+                repo.git.update_index("--add", "--", rel, env=env)
+                staged = repo.git.rev_parse(f":0:{rel}", env=env)
             if skip_unchanged and head and repo.git.write_tree(env=env) == head.tree.hexsha:
                 return head.hexsha
-            return self._write_commit(repo, index, head, message)
+            sha = self._write_commit(repo, index, head, message)
+        saved = self._blob_sha(repo.commit(sha), rel)
+        # A hook may reformat a new version, but the version a write is about to
+        # replace (skip_unchanged) exists nowhere else once it is overwritten.
+        if saved != staged and (skip_unchanged or saved in (None, self._blob_sha(head, rel))):
+            raise NoteNotCommittedError(
+                f"A Git hook kept the current text of {rel} out of the commit. "
+                "Try again if the hook reformatted the file, or commit the note yourself"
+            )
+        return sha
+
+    @staticmethod
+    def _blob_sha(commit: Commit | None, path: str) -> str | None:
+        try:
+            return (commit.tree / path).hexsha if commit else None
+        except KeyError:
+            return None
+
+    def check_directory(self, directory: Path) -> None:
+        """Raise if HEAD has a file here, which a commit of a note below would delete.
+
+        Raises:
+            NoteNotCommittedError: If the deletion of that file has to be committed first
+        """
+        head = self._head(self.repo) if self.repo else None
+        if head is None:
+            return
+        rel = directory.relative_to(self.base_dir)
+        for path in map(str, (*reversed(rel.parents[:-1]), rel)):
+            try:
+                if isinstance(head.tree / path, Blob):
+                    raise NoteNotCommittedError(
+                        f"Git still has a file {path}, where the note needs a directory. "
+                        "Commit its deletion first"
+                    )
+            except KeyError:
+                return
 
     def commit_create(self, note_id: UUID, title: str, path: Path | None = None) -> str | None:
         """Commit a newly created note."""
@@ -417,7 +463,11 @@ __pycache__/
         return self._commit("update", note_id, title, path)
 
     def checkpoint(self, note_id: UUID, title: str, path: Path) -> str | None:
-        """Keep an imported or externally edited version before replacing it."""
+        """Keep an imported or externally edited version before replacing it.
+
+        Raises:
+            NoteNotCommittedError: If a hook kept exactly this version out of the commit
+        """
         return self._commit("update", note_id, title, path, skip_unchanged=True)
 
     def commit_delete(self, note_id: UUID, title: str, path: Path | None = None) -> str | None:

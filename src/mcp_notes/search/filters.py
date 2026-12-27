@@ -134,8 +134,9 @@ def filters_to_qdrant(filters: SearchFilters) -> "list[Condition]":
     """
     Convert SearchFilters to Qdrant filter conditions.
 
-    The title and category filters are missing, because Qdrant only matches
-    parts of a text in the same case, and no prefix of a category.
+    The title filter is missing, because Qdrant only matches parts of a text
+    in the same case. The category matches exactly, because Qdrant matches no
+    prefix. The search engine selects the child categories itself.
 
     Args:
         filters: Parsed search filters
@@ -163,6 +164,9 @@ def filters_to_qdrant(filters: SearchFilters) -> "list[Condition]":
     if filters.exclude_tags:
         excluded = FieldCondition(key="tags", match=MatchAny(any=filters.exclude_tags))
         conditions.append(Filter(must_not=[excluded]))
+
+    if filters.category:
+        conditions.append(FieldCondition(key="category", match=MatchValue(value=filters.category)))
 
     if filters.after or filters.before:
         created = DatetimeRange(gte=filters.after, lt=filters.before)

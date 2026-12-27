@@ -4,6 +4,7 @@ import asyncio
 import logging
 import re
 from collections.abc import Callable, Iterable, Sequence
+from dataclasses import replace
 from datetime import datetime
 from typing import Any, Literal, cast
 from uuid import UUID
@@ -284,7 +285,7 @@ class NoteSearchEngine:
         Filtering the best matches instead would miss every match that ranks
         below them.
         """
-        conditions = filters_to_qdrant(filters)
+        conditions = filters_to_qdrant(replace(filters, category=None))
         title = (filters.title_contains or "").casefold()
         if title or filters.category:
             summaries = self.storage.scroll_records(

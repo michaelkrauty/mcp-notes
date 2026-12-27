@@ -444,6 +444,93 @@ async def test_rejecting_hook_leaves_head_and_index_alone(service, hook):
     assert repo.git.write_tree() == tree
 
 
+@pytest.mark.parametrize("operation", ["update", "delete", "restore"])
+async def test_hook_that_unstages_an_edit_stops_the_write(service, operation):
+    note = (await service.create("Title", "body")).note
+    git = service._git
+    head = git.repo.head.commit
+    _hook(git.repo, "pre-commit", "git restore --staged -- notes")
+    edited = note.content + " unsaved"
+    note.path.write_text(edited)
+
+    if operation == "restore":
+        assert git.restore_version(note.id, head.hexsha, note.title) is None
+    else:
+        fields = {"content": "replacement"} if operation == "update" else {}
+        result = await getattr(service, operation)(note.id, **fields)
+        assert not result.success
+        assert "hook" in result.error_message
+    assert note.path.read_text() == edited
+    assert git.repo.head.commit == head
+    assert not git.repo.git.diff("--cached", "--name-only")
+
+
+async def test_save_that_a_hook_unstages_is_reported_as_uncommitted(service):
+    _hook(service._git.repo, "pre-commit", "git reset -q -- notes")
+    result = await service.create("Title", "body")
+    assert not result.success
+    assert "failed to commit" in result.error_message
+    assert result.note.path.exists()
+
+
+@pytest.mark.parametrize("rewrites_file", [True, False])
+async def test_reformatting_hook_never_costs_an_unsaved_edit(service, rewrites_file):
+    note = (await service.create("Title", "body")).note
+    repo = service._git.repo
+    rel = note.path.relative_to(service._git.base_dir)
+    if rewrites_file:
+        script = f"sed -i 's/ *$//' '{rel}'; git add '{rel}'"
+    else:
+        script = (
+            f"blob=$(git show ':{rel}' | sed 's/ *$//' | git hash-object -w --stdin)\n"
+            f'git update-index --cacheinfo "100644,$blob,{rel}"'
+        )
+    _hook(repo, "pre-commit", script)
+    head = repo.head.commit
+    note.path.write_text(note.content + " unsaved  ")
+
+    assert not (await service.update(note.id, content="replacement")).success
+    assert "unsaved" in note.path.read_text()
+    assert repo.head.commit == head
+    retried = await service.update(note.id, content="replacement  ")
+    assert retried.success == rewrites_file
+    if rewrites_file:
+        # The new version is in the file, so the hook may reformat it.
+        assert repo.git.show(f"HEAD~:{rel}").endswith("unsaved")
+        assert repo.git.show(f"HEAD:{rel}").endswith("replacement")
+    else:
+        assert "unsaved" in note.path.read_text()
+
+
+@pytest.mark.parametrize("staged", [False, True])
+async def test_move_does_not_commit_an_unrelated_deletion(service, staged):
+    note = (await service.create("Title", "body")).note
+    git = service._git
+    work = service._store.notes_dir / "work"
+    work.write_text("unrelated")
+    git.repo.git.add("notes/work")
+    git.repo.git.commit("-m", "Add a file")
+    head = git.repo.head.commit
+    work.unlink()
+    if staged:
+        git.repo.git.add("notes/work")
+
+    for result in (
+        await service.update(note.id, category="work"),
+        await service.update(note.id, category="work/sub"),
+        await service.create("Other", "body", category="work"),
+    ):
+        assert not result.success
+        assert "file notes/work," in result.error_message
+    assert git.repo.head.commit == head
+    assert [path.name for path in service._store.notes_dir.iterdir()] == [note.path.name]
+
+    git.repo.git.commit("-m", "Remove the file", "--", "notes/work")
+    assert (await service.update(note.id, category="work/sub")).success
+    assert (await service.create("Other", "body", category="work")).success
+    assert not git.repo.git.status("--porcelain", "--", "notes")
+
+
 @pytest.mark.parametrize("name", ["plain.md", ":(top) *[x] sp\u00e5ce.md"])
 async def test_clean_filters_apply_to_commits_and_are_undone_for_history(service, tmp_path, name):
     git = service._git

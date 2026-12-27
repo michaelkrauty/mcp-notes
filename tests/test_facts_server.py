@@ -160,6 +160,33 @@ class TestAddFact:
         assert "already exists" in result["message"].lower()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("named_by_id", [True, False])
+    async def test_add_fact_rejects_a_source_that_is_no_valid_note(
+        self, temp_fact_store, tmp_path, monkeypatch, named_by_id
+    ):
+        """A file that lost its frontmatter is no source, even if the ID still leads to it."""
+        from mcp_notes.ops import Deps
+        from mcp_notes.storage.filesystem import NoteStore
+
+        store = NoteStore(tmp_path)
+        deps = Deps(
+            get_store=lambda: store,
+            get_fact_store=lambda: temp_fact_store,
+            get_fact_indexer=facts_mod.get_fact_indexer,
+            mutation_indexer=facts_mod.mutation.get_indexer,
+        )
+        monkeypatch.setattr(facts_mod, "_deps", lambda: deps)
+        note = store.create("Source", "Jane")
+        path = note.path if named_by_id else note.path.rename(note.path.with_name("source.md"))
+        assert store.id_at(path) == note.id
+        path.write_text("not a note any more")
+
+        result = await add_fact("John", "knows", "Jane", source_type="note", source_id=str(note.id))
+        assert result["error_code"] == "invalid_input"
+        assert str(note.id) in result["message"]
+        assert temp_fact_store.count() == 0
+
+    @pytest.mark.asyncio
     async def test_add_fact_invalid_source_type(self, temp_fact_store):
         """Invalid source type returns error."""
         result = await add_fact(

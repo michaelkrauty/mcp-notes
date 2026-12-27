@@ -192,8 +192,9 @@ class TestFiltersToQdrant:
         assert len(conditions) == 2
 
     def test_category_filter(self):
-        """The search engine adds the category, as it depends on which children exist."""
-        assert filters_to_qdrant(SearchFilters(category="projects/mcp")) == []
+        """Category filter matches exactly; the search engine adds the child categories."""
+        (condition,) = filters_to_qdrant(parse_search_query("category:projects/mcp"))
+        assert (condition.key, condition.match.value) == ("category", "projects/mcp")
 
     def test_empty_filters(self):
         """Empty filters produce no conditions."""

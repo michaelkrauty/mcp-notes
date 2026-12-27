@@ -385,6 +385,59 @@ def test_unusual_tags_are_replaced_safely(tmp_path, fields):
         assert (kept in path.read_text()) == (kept in fields)
 
 
+@pytest.mark.parametrize(
+    ("fields", "title", "tags"),
+    [
+        (
+            "base: &b {{tags: [x, y], title: Old}}\n<<: *b\ntitle: 1.10\ntags: [No]\n",
+            "1.10",
+            ["no"],
+        ),
+        ("tags: [1.10]\ntitle: T\nbase: &b {{tags: [x, y]}}\n<<: *b\n", "T", ["1.10"]),
+        (
+            "a: &a {{tags: [x, y]}}\nb: &b {{<<: *a, tags: [1.10]}}\n<<: *b\ntitle: T\n",
+            "T",
+            ["1.10"],
+        ),
+        ("a: &a {{tags: [x]}}\nb: &b {{title: 1.0}}\n<<: [*a, *b]\n", "1.0", ["x"]),
+    ],
+)
+def test_merged_defaults_can_be_read_and_edited(tmp_path, fields, title, tags):
+    text = "---\nid: {id}\ncreated: 2024-05-01\nmodified: 2024-05-01\n"
+    store, note_id, _ = _import(tmp_path, text + fields + "---\nx")
+    note = store.read(note_id)
+    assert (note.title, note.tags) == (title, tags)
+    note = store.update(note_id, tags=["new"])
+    assert store.read(note_id) == note
+    assert (note.title, note.tags) == (title, ["new"])
+
+
+def test_duplicate_key_in_a_nested_mapping_is_rejected():
+    fields = "id: x\ntitle: T\nextra: {a: 1, a: 2}\n"
+    with pytest.raises(ValueError, match="duplicate key 'a'"):
+        parse_note(f"---\n{fields}---\n")
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        "tags: &old [a]\nlinks: [*old]\n",
+        "tags: &old [a]\nlinks: [7, {{url: x}}, *old]\n",
+        "tags: &old [a]\nother: *old\nlinks: 7\n",
+    ],
+)
+def test_editing_tags_keeps_the_links_that_refer_to_them(tmp_path, fields):
+    text = "---\nid: {id}\ntitle: T\ncreated: 2024-05-01\nmodified: 2024-05-01\n"
+    store, note_id, path = _import(tmp_path, text + fields + "---\nx")
+    before = parse_note(path.read_text()).raw_frontmatter
+    note = store.update(note_id, tags=["new"])
+    after = parse_note(path.read_text()).raw_frontmatter
+    assert store.read(note_id) == note
+    assert after["tags"] == ["new"]
+    for key in ("links", "other"):
+        assert after.get(key) == before.get(key)
+
+
 def test_flow_frontmatter_falls_back_to_full_serialization(tmp_path):
     text = (
         "---\n{{id: {id}, title: T, created: 2024-05-01, modified: 2024-05-01, "
@@ -403,7 +456,7 @@ def test_merged_timestamp_falls_back_and_keeps_body_line_endings(tmp_path):
     note = store.update(note_id, tags=["a"])
     assert store.read(note_id) == note
     assert path.read_bytes().endswith(b"---\r\n\r\na\rb\r\n")
-    assert parse_note(note.content).raw_frontmatter["links"] == ["https://example.org/"]
+    assert parse_note(note.content).raw_frontmatter["links"] == "https://example.org/"
 
 
 def test_content_edit_keeps_the_line_endings_of_other_lines(tmp_path):

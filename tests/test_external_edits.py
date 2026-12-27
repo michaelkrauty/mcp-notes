@@ -17,6 +17,7 @@ from mcp_notes.singletons import get_git, get_indexer, get_store
 from mcp_notes.tools import health as health_tools
 from tests.tool_calls import (
     add_fact,
+    add_facts_batch,
     create_note,
     delete_note,
     index_notes,
@@ -74,6 +75,37 @@ async def test_fact_added_after_the_edit_is_current():
     await add_fact("Project", "uses", "Beta", source_type="note", source_id=note["id"])
     await index_notes()
     assert await statuses() == {"active": 1}
+
+
+async def test_only_facts_older_than_the_edit_are_marked():
+    note_id, path = await cited_note()
+    replace(path, "Alpha", "Beta")
+    await add_fact("Project", "uses", "Beta", source_type="note", source_id=note_id)
+    await index_notes()
+    assert await statuses() == {"active": 1, "modified": 1}
+    (stale,) = (await verify_facts())["results"]
+    assert stale["object"] == "Alpha"
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("change", ["edit", "delete", "none"])
+async def test_source_that_was_never_indexed_is_tracked(change, batch):
+    await create_note(title="Other", content="Other")
+    # Written by another program, and not seen by an index pass before the fact is added.
+    note = get_store().create("Source", "Project uses Alpha")
+    fact = {"subject": "Project", "predicate": "uses", "object": "Alpha"}
+    fact |= {"source_type": "note", "source_id": str(note.id)}
+    if batch:
+        await add_facts_batch([fact])
+    else:
+        await add_fact(**fact)
+    if change == "edit":
+        replace(note.path, "Alpha", "Beta")
+    elif change == "delete":
+        note.path.unlink()
+    await index_notes()
+    expected = {"edit": "modified", "delete": "deleted", "none": "active"}[change]
+    assert await statuses() == {expected: 1}
 
 
 async def test_deleted_source_that_returns_needs_review():
