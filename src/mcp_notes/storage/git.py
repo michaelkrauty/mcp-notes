@@ -400,14 +400,15 @@ __pycache__/
             previous = self._find_note_path_in_tree(head, note_id, hint)
         if action == "delete" and not previous:
             return None
+        removed = previous if previous != rel or action == "delete" else None
         staged = None
         with TemporaryDirectory(dir=repo.git_dir) as tmp:
             index = Path(tmp) / "index"
             env = self._env(index)
             if head is not None:
                 repo.git.read_tree("--no-sparse-checkout", head.hexsha, env=env)
-            if previous and (previous != rel or action == "delete"):
-                repo.git.update_index("--force-remove", "--", previous, env=env)
+            if removed:
+                repo.git.update_index("--force-remove", "--", removed, env=env)
             if action != "delete":
                 # Applies clean filters and line-ending attributes, but not ignore rules.
                 # Fails where HEAD has a file in place of a directory, or the reverse,
@@ -417,6 +418,8 @@ __pycache__/
             if skip_unchanged and head and repo.git.write_tree(env=env) == head.tree.hexsha:
                 return head.hexsha
             sha = self._write_commit(repo, index, head, message)
+        if removed and self._blob_sha(repo.commit(sha), removed):
+            raise NoteNotCommittedError(f"A Git hook kept {removed} in the commit")
         saved = self._blob_sha(repo.commit(sha), rel)
         # A hook may reformat a new version, but the version a write is about to
         # replace (skip_unchanged) exists nowhere else once it is overwritten.

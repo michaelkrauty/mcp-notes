@@ -473,6 +473,22 @@ async def test_save_that_a_hook_unstages_is_reported_as_uncommitted(service):
     assert result.note.path.exists()
 
 
+@pytest.mark.parametrize("action", ["move", "delete"])
+async def test_removal_that_a_hook_undoes_is_reported_as_uncommitted(service, action):
+    note = (await service.create("Title", "body")).note
+    repo = service._git.repo
+    rel = note.path.relative_to(service._git.base_dir)
+    head = repo.head.commit
+    restage = "$(echo other | git hash-object -w --stdin)"
+    _hook(repo, "pre-commit", f'git update-index --add --cacheinfo "100644,{restage},{rel}"')
+    if action == "move":
+        result = await service.update(note.id, category="elsewhere")
+    else:
+        result = await service.delete(note.id)
+    assert not result.success
+    assert repo.head.commit == head
+
+
 @pytest.mark.parametrize("rewrites_file", [True, False])
 async def test_reformatting_hook_never_costs_an_unsaved_edit(service, rewrites_file):
     note = (await service.create("Title", "body")).note
