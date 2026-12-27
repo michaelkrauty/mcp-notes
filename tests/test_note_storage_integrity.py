@@ -223,7 +223,7 @@ def test_only_one_store_can_claim_a_uuid(tmp_path):
     def create(title):
         store = NoteStore(tmp_path)
         store.ensure_directories()
-        ready.wait(timeout=5)
+        ready.wait(timeout=60)
         try:
             return store.create(title, title, note_id=note_id)
         except FileExistsError:

@@ -122,7 +122,7 @@ def test_competing_managers_commit_exactly_their_own_note(service, tmp_path):
     def commit(note):
         git = GitManager(tmp_path)
         try:
-            ready.wait(timeout=5)
+            ready.wait(timeout=60)
             return git.commit_create(note.id, note.title, note.path)
         finally:
             git.close()

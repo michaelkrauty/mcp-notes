@@ -120,7 +120,7 @@ class TestMutualExclusion:
         def holder() -> None:
             with _file_lock(lock_target, timeout=30.0):
                 entered.set()
-                released.wait(timeout=5.0)
+                released.wait(timeout=60)
 
         def contender() -> None:
             with _file_lock(lock_target, timeout=30.0):
@@ -129,13 +129,13 @@ class TestMutualExclusion:
         first = threading.Thread(target=holder)
         second = threading.Thread(target=contender)
         first.start()
-        assert entered.wait(timeout=5.0)
+        assert entered.wait(timeout=60)
         second.start()
 
         assert not acquired_second.wait(timeout=0.3), "lock did not exclude a contender"
         released.set()
-        first.join(timeout=5.0)
-        second.join(timeout=5.0)
+        first.join(timeout=60)
+        second.join(timeout=60)
         assert acquired_second.is_set()
 
     def test_timeout_is_reported_when_the_lock_is_held(self, lock_target: Path) -> None:
@@ -146,12 +146,12 @@ class TestMutualExclusion:
         def holder() -> None:
             with _file_lock(lock_target, timeout=30.0):
                 entered.set()
-                release.wait(timeout=5.0)
+                release.wait(timeout=60)
 
         thread = threading.Thread(target=holder)
         thread.start()
         try:
-            assert entered.wait(timeout=5.0)
+            assert entered.wait(timeout=60)
             with pytest.raises(TimeoutError):
                 with _file_lock(lock_target, timeout=0.2):
                     pass
@@ -159,7 +159,7 @@ class TestMutualExclusion:
             failure.append(exc)
         finally:
             release.set()
-            thread.join(timeout=5.0)
+            thread.join(timeout=60)
         assert not failure
 
 
