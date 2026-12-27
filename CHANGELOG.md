@@ -1,5 +1,18 @@
 # Changelog
 
+## [3.2.1] - 2026-12-26
+
+This release uses vector-core 2.0.3. Existing indexes need no rebuild.
+
+### Fixed
+
+- Deletion reserves the note's UUID before removing the file so a retry cannot silently select another copy. If deletion stops before it updates cited facts, indexing the same notes directory finishes the update.
+- A failed keyword vocabulary update now leaves the note pending. The next index retries it instead of treating incomplete keyword vectors as current.
+
+### Changed
+
+- Status checks for broken and orphaned links in one pass. The skill shows how to get paths without excerpts.
+
 ## [3.2.0] - 2026-12-26
 
 This release uses vector-core 2.0.2. Existing indexes keep working and nothing needs to be embedded again.
