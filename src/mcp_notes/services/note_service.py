@@ -283,14 +283,12 @@ class NoteService:
                     note_id,
                     before_delete=lambda path, title: _checkpoint(self._git, note_id, path, title),
                     after_delete=record_deletion,
+                    mark_deleted=self._integrity.mark_note_deleted,
                 )
             except BaseException:
                 # Re-read the current file, not the version from before the await.
                 await self._safe_index(note_id)
                 raise
-
-            # Mark fact sources as deleted
-            self._safe_mark_deleted(note_id)
 
             return NoteOperationResult(
                 success=True,
@@ -330,12 +328,3 @@ class NoteService:
                 logger.info(f"Marked {count} fact sources as modified for note {note_id}")
         except Exception as e:
             logger.warning(f"Failed to mark fact sources as modified: {e}")
-
-    def _safe_mark_deleted(self, note_id: UUID) -> None:
-        """Mark fact sources as deleted, logging errors but not failing."""
-        try:
-            count = self._integrity.mark_note_deleted(note_id)
-            if count > 0:
-                logger.info(f"Marked {count} fact sources as deleted for note {note_id}")
-        except Exception as e:
-            logger.warning(f"Failed to mark fact sources as deleted: {e}")

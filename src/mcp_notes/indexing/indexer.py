@@ -329,6 +329,11 @@ class NoteIndexer:
         await self._ensure_global_vocab()
         await self.ensure_collection()
 
+        if (get_integrity := self._get_integrity) is not None:
+            self.note_store.retry_deleted_sources(
+                lambda note_id: get_integrity().mark_note_deleted(note_id)
+            )
+
         # Notes with points before pass 2, including chunk-only groups
         held: dict[str, list[set[str]]] = {}
         indexed: dict[str, str] = {}

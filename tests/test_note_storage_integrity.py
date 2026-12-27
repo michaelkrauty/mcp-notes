@@ -122,6 +122,26 @@ def test_deleting_the_original_never_promotes_a_stale_copy(tmp_path, discovery):
     assert copy.read_text() == stale
 
 
+def test_delete_requires_a_durable_reservation_before_unlink(tmp_path, monkeypatch):
+    store = NoteStore(tmp_path)
+    note = store.create("Original", "current")
+    copy = store.notes_dir / f"copy-{note.id}.md"
+    stale = note.content.replace("current", "stale")
+    copy.write_text(stale)
+
+    def full(mapping):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store.uuid_index, "_write", full)
+    with pytest.raises(OSError, match="disk full"):
+        store.delete(note.id)
+    assert NoteStore(tmp_path).read(note.id) == note
+    assert NoteStore(tmp_path).delete(note.id)
+    with pytest.raises(NoteNotFoundError):
+        NoteStore(tmp_path).delete(note.id)
+    assert copy.read_text() == stale
+
+
 def test_rejected_copy_does_not_become_an_external_rename(tmp_path):
     store = NoteStore(tmp_path)
     note = store.create("Original", "current")

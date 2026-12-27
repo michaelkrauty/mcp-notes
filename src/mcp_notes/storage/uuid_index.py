@@ -6,6 +6,7 @@ import os
 import threading
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple
@@ -158,6 +159,21 @@ class UUIDIndex:
         self._signature = _signature(os.stat(self.index_path))
         logger.debug(f"Saved UUID index with {len(mapping.paths)} entries")
 
+    def _persist(self, changes: list[_Change]) -> None:
+        """Apply changes under both locks. Do not adopt a failed write."""
+        loaded = None if self._rebuild_owed else self._read_file()
+        if loaded is None:
+            mapping = self._scan() if self._rebuild_owed else self._index.copy()
+        else:
+            mapping = loaded[0]
+        if _apply_changes(mapping, changes) or loaded is None:
+            self._write(mapping)
+        else:
+            self._signature = loaded[1]
+        self._index = mapping
+        self._pending = []
+        self._rebuild_owed = False
+
     def _commit(self, changes: list[_Change]) -> None:
         """
         Persist changes in one transaction under the cross-process file lock.
@@ -175,30 +191,25 @@ class UUIDIndex:
             changes = [*self._pending, *changes]
             try:
                 with file_lock(self.index_path):
-                    if self._rebuild_owed:
-                        mapping = self._scan()
-                        _apply_changes(mapping, changes)
-                        self._write(mapping)
-                    elif (loaded := self._read_file()) is None:
-                        # Rewrite even if nothing changed, to restore a valid file
-                        mapping = self._index.copy()
-                        _apply_changes(mapping, changes)
-                        self._write(mapping)
-                    else:
-                        mapping, signature = loaded
-                        if _apply_changes(mapping, changes):
-                            self._write(mapping)
-                        else:
-                            self._signature = signature
+                    self._persist(changes)
             except OSError as e:
                 logger.error(f"Failed to save UUID index: {e}")
                 mapping = self._index.copy()
                 _apply_changes(mapping, changes)
                 self._pending = changes
-            else:
-                self._pending = []
-                self._rebuild_owed = False
-            self._index = mapping
+                self._index = mapping
+
+    @contextmanager
+    def reserve_deletion(self, note_id: UUID, path: Path) -> Iterator[None]:
+        """Persist the original path before unlink, or abort the deletion.
+
+        Keep scanners out until unlink: seeing the original still in place
+        would let a rebuild clear the reservation before the file disappears.
+        """
+        change = _Change(str(note_id), None, str(path.relative_to(self.notes_dir)))
+        with self._lock, file_lock(self.index_path):
+            self._persist([*self._pending, change])
+            yield
 
     def _reload_if_changed(self) -> bool:
         """

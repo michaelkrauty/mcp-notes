@@ -582,6 +582,7 @@ class NoteStore:
         *,
         before_delete: Callable[[Path, str], None] | None = None,
         after_delete: Callable[[Path, str], None] | None = None,
+        mark_deleted: Callable[[UUID], int] | None = None,
     ) -> bool:
         """
         Delete a note.
@@ -592,6 +593,7 @@ class NoteStore:
             note_id: Note UUID
             before_delete: Checkpoint the current file under the note lock, or raise to abort
             after_delete: Record the removal under the same lock, or raise to undo it
+            mark_deleted: Invalidate citations after success, retrying on the next index
 
         Returns:
             True if deleted
@@ -609,13 +611,19 @@ class NoteStore:
             parsed = read_parsed_note(path, note_id)
             if before_delete is not None:
                 before_delete(path, parsed.title)
-            if original is not None and read_note_bytes(path) != original:
-                raise OSError(f"Note changed during deletion: {path}")
-
-            path.unlink()
-            # A reader can discover files during the Git commit. Reserve the
-            # ID now, before any such scan can promote a leftover copy.
-            self.uuid_index.remove(note_id, deleted_path=path)
+            marker = self.uuid_index.index_dir / f"{note_id}.deleting"
+            try:
+                with self.uuid_index.reserve_deletion(note_id, path):
+                    if mark_deleted is not None:
+                        _atomic_write(marker, str(path.relative_to(self.notes_dir)), sync_dir=True)
+                    if original is not None and read_note_bytes(path) != original:
+                        raise OSError(f"Note changed during deletion: {path}")
+                    path.unlink()
+            except BaseException:
+                if mark_deleted is not None:
+                    marker.unlink(missing_ok=True)
+                self.uuid_index.rebuild()
+                raise
             if after_delete is not None:
                 try:
                     after_delete(path, parsed.title)
@@ -627,6 +635,8 @@ class NoteStore:
                         _atomic_write(
                             path, original.decode(), replace=False, sync_dir=True, mode=mode
                         )
+                    if mark_deleted is not None:
+                        marker.unlink(missing_ok=True)
                     # Do not register a foreign or incomplete replacement as ours.
                     with suppress(OSError, ValueError, NoteTooLargeError):
                         read_parsed_note(path, note_id)
@@ -635,11 +645,43 @@ class NoteStore:
                         self.uuid_index.rebuild()
                     raise
 
+            if mark_deleted is not None:
+                self._finish_deletion(marker, note_id, mark_deleted)
             # Cleanup empty folders
             self._cleanup_empty_folders(path.parent)
 
             logger.info(f"Deleted note: {note_id}")
             return True
+
+    @staticmethod
+    def _finish_deletion(marker: Path, note_id: UUID, mark_deleted: Callable[[UUID], int]) -> None:
+        try:
+            mark_deleted(note_id)
+            marker.unlink()
+        except Exception as e:
+            logger.warning(f"Could not mark citations of deleted note {note_id}: {e}")
+
+    def retry_deleted_sources(self, mark_deleted: Callable[[UUID], int]) -> None:
+        """Replay only this root's unfinished deletions, never absence alone."""
+        for marker in (self.base_dir / ".index").glob("*.deleting"):
+            try:
+                note_id = UUID(marker.stem)
+                with _file_lock(self._get_note_lock_path(note_id)):
+                    if not marker.is_file() or marker.is_symlink():
+                        continue
+                    path = self.notes_dir / marker.read_text()
+                    self._validate_path(path)
+                    self.notes_dir.stat()
+                    try:
+                        path.stat()
+                    except FileNotFoundError:
+                        if self.locate(note_id) is None:
+                            self._finish_deletion(marker, note_id, mark_deleted)
+                            continue
+                    # Interrupted before unlink, rolled back or already restored.
+                    marker.unlink()
+            except Exception as e:
+                logger.warning(f"Could not reconcile note deletion {marker}: {e}")
 
     def list_all(self) -> list[NoteSummary]:
         """List all notes as summaries, tracking parse errors like iter_all."""
