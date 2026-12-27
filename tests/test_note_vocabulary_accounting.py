@@ -621,7 +621,15 @@ async def test_vocabulary_write_failure_does_not_lose_the_note(notes_vocab, monk
         if p["type"] == "note" and not is_derived_fragment(p)
     )
     assert "lockedoutterm" in summary["embedding_text"]
-    assert summary["source_reindex_pending"] is False
+    assert summary["source_reindex_pending"] is True
+    async with indexer.collection_operation():
+        assert "lockedoutterm" not in set().union(*await indexer._indexed_token_sets(note.id))
+
+    assert (await indexer.index_all()).index_healthy
+    async with indexer.collection_operation():
+        assert "lockedoutterm" in set().union(*await indexer._indexed_token_sets(note.id))
+        assert (await indexer._get_indexed_hashes())[str(note.id)]
+    assert contribution(vocab) == registration(source_token_sets(indexer))
 
 
 async def test_failed_vocabulary_write_is_never_compensated(notes_vocab, monkeypatch):
