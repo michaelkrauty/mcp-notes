@@ -673,13 +673,15 @@ class NoteStore:
                     self._validate_path(path)
                     self.notes_dir.stat()
                     try:
-                        path.stat()
+                        # Another note may have taken the path since.
+                        present = read_parsed_note(path).id == note_id
                     except FileNotFoundError:
-                        if self.locate(note_id) is None:
-                            self._finish_deletion(marker, note_id, mark_deleted)
-                            continue
-                    # Interrupted before unlink, rolled back or already restored.
-                    marker.unlink()
+                        present = False
+                    if present or self.locate(note_id) is not None:
+                        # Interrupted before unlink, rolled back or already restored.
+                        marker.unlink()
+                    else:
+                        self._finish_deletion(marker, note_id, mark_deleted)
             except Exception as e:
                 logger.warning(f"Could not reconcile note deletion {marker}: {e}")
 
