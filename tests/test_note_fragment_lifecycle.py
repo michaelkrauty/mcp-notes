@@ -3,7 +3,6 @@
 from unittest.mock import AsyncMock
 
 import pytest
-from qdrant_client import AsyncQdrantClient
 from qdrant_client.models import FieldCondition, Filter, MatchValue, SparseVector
 from vector_core import EmbeddingClient, QdrantStorage, generate_point_id
 from vector_core.embeddings.global_vocab import GlobalVocabulary
@@ -27,6 +26,7 @@ from mcp_notes.search.engine import NoteSearchEngine
 from mcp_notes.settings import settings
 from mcp_notes.storage.filesystem import NoteStore
 from mcp_notes.storage.parser import parse_note
+from tests.memory import MemoryClient
 
 
 def isolated_embedder(capacity, namespace="first"):
@@ -53,7 +53,7 @@ async def notes_index(tmp_path, monkeypatch):
     store = NoteStore(tmp_path / "source")
     note = store.create("Context", "paragraph " * 4000 + "TAIL_MARKER")
     storage = QdrantStorage(url="http://isolated.invalid", embedding_dim=128)
-    storage._client = AsyncQdrantClient(location=":memory:")
+    storage._client = MemoryClient()
     vocab = GlobalVocabulary(db_path=tmp_path / "vocabulary.db")
     embedder = isolated_embedder(256)
     indexer = NoteIndexer(store, storage, embedder, vocab)
@@ -389,7 +389,7 @@ async def test_note_summary_results_carry_an_excerpt(tmp_path, monkeypatch, quer
     store = NoteStore(tmp_path / "source")
     note = store.create("Summary title", "Body text with SUMMARY_MARKER.", tags=["excerpt"])
     storage = QdrantStorage(url="http://isolated.invalid", embedding_dim=128)
-    storage._client = AsyncQdrantClient(location=":memory:")
+    storage._client = MemoryClient()
     vocab = GlobalVocabulary(db_path=tmp_path / "vocabulary.db")
     embedder = isolated_embedder(100000)
     try:

@@ -1,10 +1,10 @@
 """Knowledge searches roll up real fragments and hydrate canonical display fields."""
 
+from dataclasses import replace
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
-from qdrant_client import AsyncQdrantClient
 from qdrant_client.models import PointStruct
 from vector_core import EmbeddingClient, QdrantStorage, generate_point_id
 from vector_core.embeddings.client import CircuitBreakerOpenError
@@ -16,6 +16,7 @@ from mcp_notes.ops import Deps
 from mcp_notes.ops.search import search_notes
 from mcp_notes.search.engine import NoteSearchEngine
 from mcp_notes.storage.filesystem import NoteStore
+from tests.memory import MemoryClient
 
 
 def entity_source(entity_type, entity_id, body):
@@ -41,7 +42,7 @@ async def test_filtered_tail_fragments_preserve_distinct_entities_and_display_fi
     tmp_path, monkeypatch, entity_type, degraded, mixed
 ):
     storage = QdrantStorage(url="http://isolated.invalid", embedding_dim=2)
-    storage._client = AsyncQdrantClient(location=":memory:")
+    storage._client = MemoryClient()
     embedder = EmbeddingClient(
         model="isolated",
         dim=2,
@@ -136,7 +137,7 @@ async def test_filtered_tail_fragments_preserve_distinct_entities_and_display_fi
 @pytest.fixture
 async def isolated_entity_engine(tmp_path, monkeypatch):
     storage = QdrantStorage(url="http://127.0.0.1:1", embedding_dim=2)
-    storage._client = AsyncQdrantClient(location=":memory:")
+    storage._client = MemoryClient()
     embedder = EmbeddingClient(
         model="isolated",
         dim=2,
@@ -385,7 +386,7 @@ async def test_mixed_search_rejects_stale_canonical_lineage(
         canonical["type"] = "glossary" if entity_type == "fact" else "fact"
     else:
         canonical[f"{entity_type}_id"] = str(uuid4())
-    await client.upsert(collection, points=[points[0].model_copy(update={"payload": canonical})])
+    await client.upsert(collection, points=[replace(points[0], payload=canonical)])
     embedder.embed_single_cached = AsyncMock(
         side_effect=CircuitBreakerOpenError("isolated", retry_after=1.0)
     )

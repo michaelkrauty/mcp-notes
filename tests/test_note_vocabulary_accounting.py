@@ -14,7 +14,6 @@ from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
-from qdrant_client import AsyncQdrantClient
 from qdrant_client.models import FieldCondition, Filter, MatchValue
 from vector_core import EmbeddingClient, QdrantStorage, generate_point_id
 from vector_core.embeddings.global_vocab import GlobalVocabulary
@@ -34,6 +33,7 @@ from mcp_notes.services.note_service import NoteService
 from mcp_notes.settings import settings
 from mcp_notes.storage.filesystem import NoteStore
 from mcp_notes.storage.parser import parse_note
+from tests.memory import MemoryClient
 
 WORDS = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel"]
 
@@ -66,7 +66,7 @@ async def notes_vocab(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "section_overlap_chars", 0)
     store = NoteStore(tmp_path / "source")
     storage = QdrantStorage(url="http://isolated.invalid", embedding_dim=128)
-    storage._client = AsyncQdrantClient(location=":memory:")
+    storage._client = MemoryClient()
     vocab = GlobalVocabulary(db_path=tmp_path / "vocabulary.db")
     embedder = isolated_embedder(256)
     indexer = NoteIndexer(store, storage, embedder, vocab)

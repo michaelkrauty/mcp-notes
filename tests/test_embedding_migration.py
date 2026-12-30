@@ -7,7 +7,6 @@ from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
-from qdrant_client import AsyncQdrantClient
 from qdrant_client.models import PointStruct, SparseVector
 from vector_core import EmbeddingClient, QdrantStorage, generate_point_id
 from vector_core.embeddings.client import CircuitBreakerOpenError
@@ -31,6 +30,7 @@ from mcp_notes.storage.filesystem import NoteStore
 from mcp_notes.storage.parser import parse_note
 from mcp_notes.tools import facts, health, mutation, notes, organize
 from tests import tool_calls
+from tests.memory import MemoryClient
 
 
 def model(name="new-model", dimension=128, namespace="deployment-1"):
@@ -62,7 +62,7 @@ async def corpus(tmp_path, monkeypatch):
     monkeypatch.setattr(vector_settings, "cache_dir", tmp_path / "cache")
     monkeypatch.setattr(vector_settings, "collection_name", None)
     storage = QdrantStorage(url="http://isolated.invalid", embedding_dim=128)
-    storage._client = AsyncQdrantClient(location=":memory:")
+    storage._client = MemoryClient()
     vocab = GlobalVocabulary(db_path=tmp_path / "vocabulary.db")
     vocab.register_codebase("notes", [{"original", "content"}])
     store = NoteStore(tmp_path / "source")

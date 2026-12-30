@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
 import pytest
-from qdrant_client import AsyncQdrantClient, models
+from qdrant_client import models
 from vector_core import EmbeddingClient
 from vector_core.embeddings.client import CircuitBreakerOpenError
 from vector_core.embeddings.sparse import SparseVector
@@ -14,6 +14,7 @@ from vector_core.storage.hybrid import HybridSearcher
 from mcp_notes.ops.search import search_notes
 from mcp_notes.search.engine import NoteSearchEngine
 from mcp_notes.singletons import get_indexer
+from tests.memory import MemoryClient
 
 
 @pytest.fixture
@@ -130,7 +131,7 @@ class TailEmbeddingClient(EmbeddingClient):
 
 
 async def test_dense_only_long_tail_retrieval_and_similarity(tmp_path, monkeypatch, ready_engine):
-    client = AsyncQdrantClient(location=":memory:")
+    client = MemoryClient()
     embedder = TailEmbeddingClient(
         base_url="http://127.0.0.1:1",
         dim=2,

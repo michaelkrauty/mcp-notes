@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from qdrant_client.models import FieldCondition, MatchValue
 from vector_core.storage.embedding_fragments import is_derived_fragment
 from vector_core.storage.embedding_migration import (
     CollectionGeneration,
@@ -17,6 +16,7 @@ from vector_core.storage.embedding_migration import (
     resolve_shared_embedding_text,
 )
 from vector_core.storage.embedding_sources import stored_embedding_text
+from vector_core.storage.models import FieldCondition, MatchValue
 
 from mcp_notes.indexing.chunker import chunk_note, generate_note_summary
 from mcp_notes.indexing.indexer import NOTES_ROOT_KEY, NoteIndexer

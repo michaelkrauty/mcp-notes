@@ -23,7 +23,6 @@ from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID
 
 import pytest
-from qdrant_client import AsyncQdrantClient
 from vector_core import EmbeddingClient, QdrantStorage
 from vector_core.embeddings.global_vocab import GlobalVocabulary
 from vector_core.settings import settings as vector_settings
@@ -38,6 +37,7 @@ from mcp_notes.services.note_service import NoteService
 from mcp_notes.singletons import get_git, get_indexer, get_note_service, get_store
 from mcp_notes.storage.filesystem import NoteStore
 from mcp_notes.storage.git import GitManager
+from tests.memory import MemoryClient
 from tests.tool_calls import (
     create_note,
     delete_note,
@@ -62,7 +62,7 @@ async def spawn(tmp_path, monkeypatch):
     monkeypatch.setattr(vector_settings, "collection_name", None)
     monkeypatch.setattr(vector_settings, "cache_dir", tmp_path / "cache")
     storage = QdrantStorage(url="http://isolated.invalid", embedding_dim=DIM)
-    storage._client = AsyncQdrantClient(location=":memory:")
+    storage._client = MemoryClient()
     vocab = GlobalVocabulary(db_path=tmp_path / "vocabulary.db")
     embedders = []
 

@@ -1,5 +1,17 @@
 # Changelog
 
+## [3.3.0] - 2026-12-30
+
+This release uses vector-core 3.0.0. Existing indexes need no rebuild.
+
+### Changed
+
+- Commands start faster, as they no longer load the Python SDK of Qdrant, nor what only the maintenance of facts needs. `notes search` takes 0.6 seconds of CPU time instead of 1.8.
+
+### Added
+
+- `document_priority` in an embedding profile, or `VECTOR_EMBEDDING_DOCUMENT_PRIORITY`, sends a priority with the embedding requests for notes, so that a server that supports it can answer searches first.
+
 ## [3.2.1] - 2026-12-26
 
 This release uses vector-core 2.0.3. Existing indexes need no rebuild.

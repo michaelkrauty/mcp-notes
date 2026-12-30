@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 
 import pytest
 from qdrant_client import QdrantClient, models
+from vector_core.storage.models import Filter, encode
 
 from mcp_notes.search.filters import SearchFilters, filters_to_qdrant, parse_search_query
 
@@ -236,7 +237,10 @@ class TestFiltersToQdrant:
         ]
         client.upsert("notes", points)
 
-        found, _ = client.scroll("notes", models.Filter(must=filters_to_qdrant(filters)))
+        found, _ = client.scroll(
+            "notes",
+            models.Filter.model_validate_json(encode(Filter(must=filters_to_qdrant(filters)))),
+        )
 
         assert {point.payload["title"] for point in found} == selected
 
