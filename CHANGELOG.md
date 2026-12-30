@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- Note searches use vector-core's lightweight Qdrant REST client and defer loading fact maintenance code and unused model schemas. Existing indexes need no rebuild.
+
 ## [3.2.1] - 2026-12-26
 
 This release uses vector-core 2.0.3. Existing indexes need no rebuild.

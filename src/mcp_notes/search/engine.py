@@ -9,7 +9,16 @@ from datetime import datetime
 from typing import Any, Literal, cast
 from uuid import UUID
 
-from qdrant_client.models import (
+from vector_core import EmbeddingClient, QdrantStorage
+from vector_core.embeddings.client import CircuitBreakerOpenError
+from vector_core.embeddings.global_vocab import GlobalVocabulary
+from vector_core.embeddings.sparse import SparseVector
+from vector_core.search.rank_fusion import reciprocal_rank_fusion
+from vector_core.storage.embedding_fragments import fragment_marker
+from vector_core.storage.embedding_migration import active_embedding_collection
+from vector_core.storage.hybrid import HybridSearcher
+from vector_core.storage.hybrid import SearchResult as HybridResult
+from vector_core.storage.models import (
     Condition,
     FieldCondition,
     Filter,
@@ -25,18 +34,9 @@ from qdrant_client.models import (
     Record,
     ScoredPoint,
 )
-from qdrant_client.models import (
+from vector_core.storage.models import (
     SparseVector as QdrantSparseVector,
 )
-from vector_core import EmbeddingClient, QdrantStorage
-from vector_core.embeddings.client import CircuitBreakerOpenError
-from vector_core.embeddings.global_vocab import GlobalVocabulary
-from vector_core.embeddings.sparse import SparseVector
-from vector_core.search.rank_fusion import reciprocal_rank_fusion
-from vector_core.storage.embedding_fragments import fragment_marker
-from vector_core.storage.embedding_migration import active_embedding_collection
-from vector_core.storage.hybrid import HybridSearcher
-from vector_core.storage.hybrid import SearchResult as HybridResult
 
 from mcp_notes.constants import in_category
 from mcp_notes.indexing.indexer import (

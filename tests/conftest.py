@@ -265,18 +265,18 @@ async def offline_collection(request, tmp_path, monkeypatch, offline_identity_re
 
     Yields the in-memory database, for tests that inspect what was stored.
     """
-    from qdrant_client import AsyncQdrantClient  # noqa: PLC0415
     from vector_core import EmbeddingClient, QdrantStorage  # noqa: PLC0415
     from vector_core.settings import settings as vector_settings  # noqa: PLC0415
 
     import mcp_notes.indexing.indexer as indexer_module  # noqa: PLC0415
     import mcp_notes.search.engine as engine_module  # noqa: PLC0415
     import mcp_notes.singletons as singletons_module  # noqa: PLC0415
+    from tests.memory import MemoryClient  # noqa: PLC0415
 
     if requires_full_stack.mark in request.node.iter_markers("skipif"):
         raise RuntimeError(f"{request.node.nodeid} requires the full stack; it cannot run offline")
 
-    database = AsyncQdrantClient(location=":memory:")
+    database = MemoryClient()
     dimension = vector_settings.embedding_dim
     handles: list[QdrantStorage | EmbeddingClient] = []
 
@@ -288,7 +288,7 @@ async def offline_collection(request, tmp_path, monkeypatch, offline_identity_re
         fixture owns the database.
         """
 
-        def _new_client(self) -> AsyncQdrantClient:
+        def _new_client(self) -> MemoryClient:
             return database
 
         async def close(self) -> None:

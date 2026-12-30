@@ -4,10 +4,15 @@ from datetime import datetime
 from pathlib import Path
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
-class Note(BaseModel):
+class _Model(BaseModel):
+    # A CLI process typically needs just one or two of these schemas.
+    model_config = ConfigDict(defer_build=True)
+
+
+class Note(_Model):
     """Full note representation."""
 
     id: UUID
@@ -21,7 +26,7 @@ class Note(BaseModel):
     modified: datetime
 
 
-class NoteSummary(BaseModel):
+class NoteSummary(_Model):
     """Lightweight note summary for listings."""
 
     id: UUID
@@ -34,7 +39,7 @@ class NoteSummary(BaseModel):
     excerpt: str = ""  # First N chars of content
 
 
-class SearchResult(BaseModel):
+class SearchResult(_Model):
     """Search result with relevance info."""
 
     note: NoteSummary
@@ -49,7 +54,7 @@ class SearchResults(list[SearchResult]):
     degraded = False  # True if only keywords were compared, as there was no embedding service
 
 
-class NoteVersion(BaseModel):
+class NoteVersion(_Model):
     """Git version information for a note."""
 
     commit_sha: str
@@ -58,7 +63,7 @@ class NoteVersion(BaseModel):
     author: str
 
 
-class NoteLinks(BaseModel):
+class NoteLinks(_Model):
     """Link analysis for a note."""
 
     outgoing: list[NoteSummary] = Field(default_factory=list)
@@ -66,7 +71,7 @@ class NoteLinks(BaseModel):
     broken: list[UUID] = Field(default_factory=list)
 
 
-class IndexStatus(BaseModel):
+class IndexStatus(_Model):
     """Indexing status information."""
 
     total_notes: int
@@ -78,7 +83,7 @@ class IndexStatus(BaseModel):
     parse_error_details: list[dict[str, str]] = Field(default_factory=list)  # The first of them
 
 
-class BrokenLink(BaseModel):
+class BrokenLink(_Model):
     """Broken link reference."""
 
     source_note_id: UUID
@@ -86,7 +91,7 @@ class BrokenLink(BaseModel):
     broken_target_id: UUID
 
 
-class NoteChunk(BaseModel):
+class NoteChunk(_Model):
     """Chunk of a note for indexing."""
 
     note_id: UUID

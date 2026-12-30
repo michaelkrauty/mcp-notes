@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
 import pytest
-from qdrant_client.models import FieldCondition, MatchAny
+from vector_core.storage.models import FieldCondition, MatchAny
 from vector_core.storage.qdrant import QdrantStorage
 
 from mcp_notes.indexing.indexer import NoteIndexer

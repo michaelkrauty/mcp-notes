@@ -15,7 +15,6 @@ dependencies = [
     "gitpython~=3.1",
     "pydantic~=2.0",
     "pydantic-settings~=2.0",
-    "qdrant-client~=1.16.0",
 ]
 
 [project.urls]
@@ -32,6 +31,7 @@ tokenizer = ["vector-core[tokenizer]"]
 # interpreter and a different installed vector-core than the project pins.
 [dependency-groups]
 dev = [
+    "qdrant-client==1.16.2",
     "pytest>=8.0.0",
     "pytest-asyncio>=0.24.0",
     "pytest-mock>=3.12.0",

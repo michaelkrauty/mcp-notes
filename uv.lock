@@ -636,7 +636,6 @@ dependencies = [
     { name = "pydantic" },
     { name = "pydantic-settings" },
     { name = "pyyaml" },
-    { name = "qdrant-client" },
     { name = "vector-core" },
 ]
 
@@ -653,6 +652,7 @@ dev = [
     { name = "pytest-asyncio" },
     { name = "pytest-cov" },
     { name = "pytest-mock" },
+    { name = "qdrant-client" },
     { name = "ruff" },
     { name = "types-pyyaml" },
 ]
@@ -664,7 +664,6 @@ requires-dist = [
     { name = "pydantic", specifier = "~=2.0" },
     { name = "pydantic-settings", specifier = "~=2.0" },
     { name = "pyyaml", specifier = "~=6.0" },
-    { name = "qdrant-client", specifier = "~=1.16.0" },
     { name = "vector-core", git = "https://github.com/michaelkrauty/vector-core?tag=v2.0.3" },
     { name = "vector-core", extras = ["tokenizer"], marker = "extra == 'tokenizer'", git = "https://github.com/michaelkrauty/vector-core?tag=v2.0.3" },
 ]
@@ -678,6 +677,7 @@ dev = [
     { name = "pytest-asyncio", specifier = ">=0.24.0" },
     { name = "pytest-cov", specifier = ">=7.0.0" },
     { name = "pytest-mock", specifier = ">=3.12.0" },
+    { name = "qdrant-client", specifier = "==1.16.2" },
     { name = "ruff", specifier = ">=0.1.0" },
     { name = "types-pyyaml", specifier = ">=6.0.0" },
 ]

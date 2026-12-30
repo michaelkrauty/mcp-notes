@@ -9,7 +9,7 @@ from mcp_notes.constants import normalize_tag
 from mcp_notes.storage.slugify import slugify_category_path
 
 if TYPE_CHECKING:
-    from qdrant_client.models import Condition
+    from vector_core.storage.models import Condition
 
 
 @dataclass
@@ -144,7 +144,7 @@ def filters_to_qdrant(filters: SearchFilters) -> "list[Condition]":
     Returns:
         List of Qdrant conditions, all of which a point must meet
     """
-    from qdrant_client.models import (  # noqa: PLC0415
+    from vector_core.storage.models import (  # noqa: PLC0415
         DatetimeRange,
         FieldCondition,
         Filter,

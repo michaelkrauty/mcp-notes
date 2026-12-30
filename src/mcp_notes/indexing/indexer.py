@@ -10,19 +10,9 @@ from contextvars import ContextVar
 from datetime import UTC, datetime
 from functools import cached_property
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import UUID
 
-from qdrant_client.models import (
-    FieldCondition,
-    Filter,
-    IsEmptyCondition,
-    MatchAny,
-    MatchValue,
-    PayloadField,
-    PayloadSchemaType,
-    PointStruct,
-    Range,
-)
 from vector_core import (
     EmbeddingClient,
     QdrantStorage,
@@ -44,19 +34,27 @@ from vector_core.storage.embedding_migration import (
     embedding_collection_lock,
 )
 from vector_core.storage.embedding_sources import stored_embedding_text
+from vector_core.storage.models import (
+    FieldCondition,
+    Filter,
+    IsEmptyCondition,
+    MatchAny,
+    MatchValue,
+    PayloadField,
+    PayloadSchemaType,
+    PointStruct,
+    Range,
+)
 from vector_core.storage.qdrant import sparse_indices
 
-from mcp_notes.facts import (
-    SourceIntegrityManager,
-    SourceStatus,
-    SourceType,
-    set_source_status,
-)
 from mcp_notes.indexing.chunker import chunk_note, generate_note_summary
 from mcp_notes.models import IndexStatus
 from mcp_notes.settings import settings
 from mcp_notes.storage.filesystem import NoteStore
 from mcp_notes.storage.parser import ParsedNote, parse_note
+
+if TYPE_CHECKING:
+    from mcp_notes.facts import SourceIntegrityManager
 
 logger = logging.getLogger(__name__)
 
@@ -114,7 +112,7 @@ class NoteIndexer:
         storage: QdrantStorage | None = None,
         embedder: EmbeddingClient | None = None,
         global_vocab: GlobalVocabulary | None = None,
-        get_integrity: Callable[[], SourceIntegrityManager] | None = None,
+        get_integrity: Callable[[], "SourceIntegrityManager"] | None = None,
     ):
         """
         Initialize indexer.
@@ -1246,6 +1244,8 @@ class NoteIndexer:
         """
         if self._get_integrity is None or not notes:
             return
+        from mcp_notes.facts import SourceStatus, SourceType, set_source_status  # noqa: PLC0415
+
         try:
             store = self._get_integrity().fact_store
             by_id = {note.id: note for note in notes}
