@@ -194,6 +194,11 @@ This separates statistics, not access to a shared collection. Older points there
 | `NOTES_AUTO_INDEX` | `true` | Auto-index in the background on startup |
 | `NOTES_SEARCH_LIMIT_DEFAULT` | `10` | Search results returned if no limit is given (1 to 100) |
 | `NOTES_COLLECTION_PREFIX` | `notes` | Qdrant collection prefix |
+| `NOTES_EXCERPT_LENGTH` | `200` | Characters of a note shown in lists and search results |
+| `NOTES_MAX_NOTE_SIZE_KB` | `10240` | Largest note |
+| `NOTES_MAX_TAG_LENGTH` | `50` | Longest tag |
+| `NOTES_MAX_CHUNK_CHARS` | `80000` | Longest passage, including the title and tags repeated in it. A change indexes all notes again. |
+| `NOTES_SECTION_OVERLAP_CHARS` | `500` | Overlap between the passages of a long section. A change indexes all notes again. |
 
 Plus inherited vector-core settings (`VECTOR_QDRANT_URL`, `VECTOR_EMBEDDING_URL`, etc.).
 
@@ -242,7 +247,7 @@ Note-level semantic search ranks complete passage matches and returns distinct n
 
 Explicit fact and glossary searches return distinct entities. Default note/chunk and mixed all-types searches return distinct original source records, grouping their fragments while preserving markerless legacy matches. A note can appear with several passages, but its summary only appears if none of its passages match. Winning fact and glossary fragments use lineage-validated canonical display fields and keep highlights from the matching snippet. Similar-note queries use bounded concurrency without limiting source coverage; a failed batch is canceled and joined before the error propagates.
 
-For exact tokenizer-based input limits, install the optional extra with `uv sync --extra tokenizer` or `pip install 'mcp-notes[tokenizer]'`, then configure vector-core's tokenizer and token limit. Without that extra, vector-core uses its conservative fallback limit. Query and document formatting is handled by the embedding client; callers should provide ordinary, unprefixed text.
+For exact tokenizer-based input limits, install the optional extra with `uv sync --extra tokenizer` or `pip install 'mcp-notes[tokenizer]'`, then configure vector-core's tokenizer and token limit. Without a configured limit, complete inputs are sent, and an input that the server refuses is reported. Query and document formatting is handled by the embedding client; callers should provide ordinary, unprefixed text.
 
 ## Search Query Syntax
 
