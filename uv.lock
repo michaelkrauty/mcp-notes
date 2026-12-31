@@ -628,7 +628,7 @@ wheels = [
 
 [[package]]
 name = "mcp-notes"
-version = "3.3.0"
+version = "3.3.1"
 source = { editable = "." }
 dependencies = [
     { name = "gitpython" },
@@ -664,8 +664,8 @@ requires-dist = [
     { name = "pydantic", specifier = "~=2.0" },
     { name = "pydantic-settings", specifier = "~=2.0" },
     { name = "pyyaml", specifier = "~=6.0" },
-    { name = "vector-core", git = "https://github.com/michaelkrauty/vector-core?tag=v3.0.0" },
-    { name = "vector-core", extras = ["tokenizer"], marker = "extra == 'tokenizer'", git = "https://github.com/michaelkrauty/vector-core?tag=v3.0.0" },
+    { name = "vector-core", git = "https://github.com/michaelkrauty/vector-core?tag=v3.0.1" },
+    { name = "vector-core", extras = ["tokenizer"], marker = "extra == 'tokenizer'", git = "https://github.com/michaelkrauty/vector-core?tag=v3.0.1" },
 ]
 provides-extras = ["tokenizer"]
 
@@ -1515,8 +1515,8 @@ wheels = [
 
 [[package]]
 name = "vector-core"
-version = "3.0.0"
-source = { git = "https://github.com/michaelkrauty/vector-core?tag=v3.0.0#5aaf9711348f7e7bf92135c1d696ec0c5e674559" }
+version = "3.0.1"
+source = { git = "https://github.com/michaelkrauty/vector-core?tag=v3.0.1#8337d8f3e293f0fe03e5413c136748d1f0e1a429" }
 dependencies = [
     { name = "httpx" },
     { name = "pathspec" },
